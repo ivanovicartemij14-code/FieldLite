@@ -3,6 +3,11 @@
 #include "FireInputGate.hpp"
 #include "SceneDetail.hpp"
 #include "GraphicsPreferences.hpp"
+#include "CombatHud.hpp"
+#include "PlayerMovement.hpp"
+#include "ViewmodelMotion.hpp"
+#include "ViewmodelCatalog.hpp"
+#include "GameAudio.hpp"
 #include "VisualPipeline.hpp"
 #include "WorldVfx.hpp"
 #include "WorldAtmosphere.hpp"
@@ -103,6 +108,7 @@ bool PointBlocked(f::Vec3 position, const std::vector<f::Obstacle>& obstacles,
 
 f::Scenario CreateScenario(const f::MapPreset& map, int botsPerTeam) {
     f::Scenario scenario;
+    scenario.diverseBots=true;
     scenario.mapHalfSize = map.halfSize;
     scenario.obstacles = map.obstacles;
     scenario.player.position = f::Add(map.blueSpawn, {0, 1.65f, 0});
@@ -170,6 +176,15 @@ struct RoundConfig {
     float timeLimit = 0; // 0 means no time limit
 };
 
+f::MapPreset MapForRound(const RoundConfig& setup) {
+    auto map=f::MakeMapPreset(setup.mapIndex);
+    if(setup.timeLimit>0.f && !map.hasWater && !map.railYard) {
+        const auto spawn=map.blueSpawn;
+        map.obstacles.push_back({{spawn.x+5.f,.48f,spawn.z+3.f},{2.5f,.96f,.86f}});
+    }
+    return map;
+}
+
 struct GameSession {
     const RoundConfig config;
     f::DemoTimeline demoTimeline;
@@ -194,7 +209,7 @@ struct GameSession {
 
     explicit GameSession(RoundConfig setup)
         : config(setup), demoTimeline(setup.timeLimit > 0),
-          map(f::MakeMapPreset(setup.mapIndex)),
+          map(MapForRound(setup)),
           sim(CreateScenario(map, setup.botCount)), match(CreateFlags(map), setup.rules),
           vehicles(CreateVehicles(map)) {
         sim.SetRespawnPoint(f::Add(map.blueSpawn, {0, 1.65f, 0}));
@@ -493,13 +508,15 @@ struct ImportedAssets {
             "tidal-container-a","tidal-container-b","tidal-container-c","tidal-pile",
             "tidal-tug","tidal-buoy","tidal-ship"};
         LoadPack("scenery", "KENNEY SCENERY", importedScenery, std::size(importedScenery));
+        for(const char* item:f::kViewKeys)
+            if(item && *item && !items.count(item)) LoadPack("viewmodels","VIEWMODEL",&item,1);
         LoadTroops();
     }
-    bool DrawNative(const char* key, Vector3 position) const {
+    bool DrawNative(const char* key,Vector3 position,Color tint=WHITE) const {
         if (!enabled) return false;
         const auto it = items.find(key);
         if (it == items.end()) return false;
-        gSun.DrawModelLit(it->second.model,position,1.0f,WHITE);
+        gSun.DrawModelLit(it->second.model,position,1.0f,tint);
         return true;
     }
     bool DrawFitted(const char* key, Vector3 position, Vector3 size, float yaw = 0.0f,
@@ -569,6 +586,7 @@ bool FitScenery(const char* key, const f::Obstacle& obstacle, float yaw = 0.0f,
 
 bool DrawImportedCover(const f::Obstacle& o, bool coast) {
     const bool sideways = o.size.x > o.size.z;
+    if (o.size.y<1.1f) return FitScenery("barrier",o,sideways?90:0,{223,223,202,255});
     if (coast) {
         const float span = std::max(o.size.x,o.size.z);
         if (span >= 11.0f) {
@@ -1081,95 +1099,119 @@ void AddShotLook(f::WorldVfx& vfx,const GameSession& game,const f::ShotResult& s
     if (found) vfx.Impact(impact,normal,mat);
 }
 
-void DrawFirstPersonWeapon(const GameSession& game, const Camera3D& camera,
-                           float yaw, float pitch, bool ads, bool muzzleFlash) {
-    if (game.mounted >= 0 || game.sim.Player().health <= 0) return;
-    const int id = game.sim.Player().weaponIndex;
-    const f::WeaponSpec& spec = f::GetWeaponSpec(static_cast<f::WeaponId>(id));
-    const f::Vec3 look{std::sin(yaw)*std::cos(pitch), std::sin(pitch),
-                       std::cos(yaw)*std::cos(pitch)};
-    const f::Vec3 right = f::HorizontalRight(yaw);
-    f::Vec3 origin = f::Add({camera.position.x, camera.position.y, camera.position.z},
-                            f::Scale(look, 0.75f));
-    origin = f::Add(origin, f::Scale(right, ads ? 0.025f : 0.25f));
-    origin.y -= ads ? 0.19f : 0.29f;
-    const float recoil = std::max(0.0f, spec.fireInterval-game.sim.Player().fireCooldown);
-    const float kick = recoil < 0.10f ? (0.10f-recoil)*0.45f : 0.0f;
-    rlDisableDepthTest();
-    rlPushMatrix();
-    rlTranslatef(origin.x, origin.y-kick, origin.z);
-    rlRotatef(yaw*RAD2DEG, 0, 1, 0);
-    const float reload=spec.reloadSeconds>0
-        ? std::clamp(game.sim.Player().reloadTime/spec.reloadSeconds,0.0f,1.0f) : 0.0f;
-    const float reloadPose=std::sin(reload*PI);
-    rlRotatef(-pitch*RAD2DEG+reloadPose*22.0f,1,0,0);
-    rlTranslatef(reloadPose*.10f,-reloadPose*.25f,0);
-    rlRotatef(reloadPose*22.0f,0,0,1);
-    const bool longGun = id == 3 || id == 4;
-    const bool pistol = id == 2;
-    const bool rocket = id == 6;
-    const float length = rocket ? 0.82f : longGun ? 0.78f : pistol ? 0.38f : 0.57f;
-    DrawCube({0, 0.0f, 0.12f}, rocket ? 0.18f : 0.17f,
-             rocket ? 0.18f : 0.15f, length, {65, 75, 80, 255});
-    DrawCube({0, 0.057f, 0.35f}, rocket ? 0.19f : 0.1f, 0.04f,
-             rocket ? 0.72f : 0.62f, {38, 44, 48, 255});
-    DrawCube({0, -0.14f, 0.04f}, pistol ? 0.09f : 0.15f,
-             pistol ? 0.24f : 0.34f, pistol ? 0.14f : 0.17f,
-             {38, 45, 47, 255});
-    DrawCube({0, 0.125f, 0.10f}, 0.10f, 0.11f, 0.22f,
-             {45, 55, 59, 255});
-    if (id == 3) {
-        DrawCylinder({0, 0.17f, 0.1f}, 0.07f, 0.07f, 0.3f, 8,
-                     {32, 41, 47, 255});
-        DrawCube({0, 0.17f, 0.1f}, 0.07f, 0.07f, 0.29f, {40, 49, 54, 255});
+struct GameCasings {
+    struct Sprite { Vector3 p{},v{}; float age=4,roll=0; };
+    std::array<Sprite,20> sprites{};
+    size_t index=0;
+    void Spawn(Vector3 p,Vector3 r,Vector3 forward) {
+        auto& e=sprites[index++%sprites.size()];
+        e.p=Vector3Add(p,Vector3Add(Vector3Scale(r,.22f),Vector3Scale(forward,.64f)));
+        e.v=Vector3Add(Vector3Scale(r,1.53f),{0,1.15f,0});e.age=0;e.roll=float(index%13);
     }
-    // Two supporting sleeves follow the weapon to convey first-person scale.
-    DrawCapsule({-0.26f, -0.30f, -0.07f}, {-0.10f, -0.13f, 0.12f},
-                0.11f, 6, 3, {55, 108, 178, 255});
-    DrawCapsule({0.30f, -0.32f, -0.09f}, {0.12f, -0.15f, 0.16f},
-                0.11f, 6, 3, {54, 105, 173, 255});
-    if (muzzleFlash) {
-        DrawSphere({0, 0.0f, 0.35f+length*0.55f}, 0.13f,
-                   {254, 208, 104, 255});
+    void Update(float dt) {
+        for(auto& e:sprites) if(e.age<.95f){
+            e.age+=dt;e.v.y-=5.4f*dt;e.p=Vector3Add(e.p,Vector3Scale(e.v,dt));
+            if(e.p.y<.03f){e.p.y=.03f;e.v={0,0,0};}
+        }
     }
+    void Draw() const {
+        for(const auto& e:sprites) if(e.age<.95f){
+            const float a=e.age*18.0f+e.roll;
+            const Vector3 d{.034f*std::cos(a),.030f*std::sin(a),.019f};
+            DrawCylinderEx(e.p,Vector3Add(e.p,d),.012f,.012f,5,{206,169,83,255});
+        }
+    }
+};
+
+const char* OpticLabel(f::Optic optic) {
+    switch (optic) {
+        case f::Optic::Dot:return "DOT";
+        case f::Optic::Holographic:return "HOLO";
+        case f::Optic::Scope:return "SCOPE";
+        default:return "IRON";
+    }
+}
+
+void DrawFirstPersonWeapon(const GameSession& game,const Camera3D& camera,float yaw,float pitch,
+                           const f::ViewmodelPose& pose,bool muzzleFlash) {
+    const auto& player=game.sim.Player();
+    if(game.mounted>=0 || player.health<=0) return;
+    const int id=player.weaponIndex;
+    const auto kit=player.options;
+    constexpr float scales[]={.44f,.67f,.83f,.89f,1.02f};
+    const float size=scales[f::ViewmodelScaleRank(id)];
+    const float aim=pose.aimBlend;
+    const f::Vec3 look{std::sin(yaw)*std::cos(pitch),std::sin(pitch),std::cos(yaw)*std::cos(pitch)};
+    const f::Vec3 right=f::HorizontalRight(yaw);
+    auto origin=f::Add(f::Vec3{camera.position.x,camera.position.y,camera.position.z},f::Scale(look,.77f+pose.z*f::GameVisualKick(static_cast<f::WeaponId>(id))));
+    origin=f::Add(origin,f::Scale(right,.25f*(1.f-aim)+.012f*aim+pose.x));
+    origin.y-=.30f-.125f*aim-pose.y;
+    rlDisableDepthTest(); rlPushMatrix();
+    rlTranslatef(origin.x,origin.y,origin.z);
+    rlRotatef(yaw*RAD2DEG+pose.yaw,0,1,0);
+    rlRotatef(-pitch*RAD2DEG+pose.pitch*f::GameVisualKick(static_cast<f::WeaponId>(id)),1,0,0);
+    rlRotatef(pose.roll,0,0,1);
+    const Color paints[]={{238,238,238,255},{175,192,154,255},{187,210,231,255},{221,171,126,255}};
+    const Color tint=paints[std::clamp(kit.paint,0,3)];
+    rlPushMatrix(); rlScalef(size,size,size);
+    const bool modeled=gImportedAssets.DrawNative(f::kViewKeys[id],{0,0,0},tint);
     rlPopMatrix();
-    rlEnableDepthTest();
+    if (!modeled) {
+        DrawCube({0,.01f,0},.17f,.18f,size,tint);
+        DrawCube({0,-.10f,-.10f},.12f,.18f,.18f,{49,57,62,255});
+    }
+    // Attachment silhouettes are stylized cosmetics, aligned to the game mesh.
+    if (kit.optic!=f::Optic::Iron) {
+        const Color optic{41,52,54,255};
+        if (kit.optic==f::Optic::Scope) {
+            DrawCylinderEx({0,.116f,-.17f},{0,.116f,.12f},.058f,.042f,9,optic);
+            DrawCylinderEx({0,.116f,-.178f},{0,.116f,-.17f},.047f,.047f,9,{86,151,157,255});
+        } else {
+            const float wide=kit.optic==f::Optic::Holographic?.13f:.095f;
+            DrawCube({0,.16f,-.067f},wide,.018f,.08f,optic);
+            DrawCube({-wide*.5f,.105f,-.067f},.017f,.106f,.08f,optic);
+            DrawCube({wide*.5f,.105f,-.067f},.017f,.106f,.08f,optic);
+            DrawSphereEx({0,.121f,-.106f},.006f,5,4,{255,137,68,255});
+        }
+    }
+    if (kit.quiet) DrawCylinderEx({0,.01f,size*.48f},{0,.01f,size*.69f},.041f,.039f,10,{55,60,65,255});
+    if (kit.grip) DrawCapsule({0,-.04f,size*.23f},{0,-.15f,size*.21f},.032f,6,3,{64,68,67,255});
+    if (kit.largeMag) DrawCube({0,-.112f,-.02f},.072f,.122f,.12f,{47,55,61,255});
+    // Authored first-person glove and sleeve geometry.
+    const Color cloth{53,96,138,255},glove{32,39,43,255};
+    const float reload=player.reloadTime>0?.16f*std::sin(PI*
+        player.reloadTime/f::ApplyGameAttachments(static_cast<f::WeaponId>(id),kit,false).reloadSeconds):0;
+    DrawCapsule({-.29f,-.29f,-.17f},{-.084f,-.10f-reload,.16f},.072f,7,3,cloth);
+    DrawCapsule({ .28f,-.28f,-.16f},{.071f,-.09f,-.08f},.075f,7,3,cloth);
+    DrawCube({-.067f,-.077f-reload,.186f},.127f,.09f,.12f,glove);
+    DrawCube({.04f,-.078f,-.073f},.115f,.11f,.095f,glove);
+    for(int i=0;i<3;++i)
+        DrawCapsule({-.047f+i*.022f,-.073f-reload,.205f},{-.047f+i*.022f,-.019f-reload,.211f},
+                    .0115f,5,2,{48,56,60,255});
+    if(id!=6) DrawCube({.04f,.052f,-.062f-pose.action*.045f},.054f,.017f,.098f,{89,102,107,255});
+    if(muzzleFlash && !kit.quiet)
+        DrawSphereEx({0,0,size*.53f},.071f,7,4,{255,216,139,220});
+    rlPopMatrix(); rlEnableDepthTest();
 }
 
-void HudBar(Rectangle rect, float value, float limit, Color color) {
-    DrawRectangleRounded(rect, 0.2f, 4, {12, 23, 30, 220});
-    const float ratio = std::clamp(value/std::max(1.0f, limit), 0.0f, 1.0f);
-    DrawRectangleRounded({rect.x+2, rect.y+2, (rect.width-4)*ratio,
-                          std::max(1.0f,rect.height-4)},0.2f,4,color);
-}
-
-void DrawMinimap(const GameSession& game, int x, int y, int size) {
-    DrawRectangle(x-7, y-27, size+14, size+34, {15, 26, 39, 211});
-    DrawRectangle(x, y, size, size, game.map.hasWater ? Color{87, 123, 132, 255}
-                                                       : Color{104, 129, 110, 255});
-    const auto px = [&](float wx) { return x + (wx+game.map.halfSize)/(2*game.map.halfSize)*size; };
-    const auto py = [&](float wz) { return y + (wz+game.map.halfSize)/(2*game.map.halfSize)*size; };
-    for (const auto& obstacle : game.map.obstacles) {
-        const float bw = obstacle.size.x/(game.map.halfSize*2)*size;
-        const float bh = obstacle.size.z/(game.map.halfSize*2)*size;
-        DrawRectangleRec({px(obstacle.center.x)-bw*0.5f, py(obstacle.center.z)-bh*0.5f,
-                          bw, bh}, {61, 71, 78, 255});
+void DrawMinimap(const GameSession& game,Rectangle area,float opacity) {
+    if(area.width<10)return;
+    const auto color=[opacity](Color c){return Fade(c,opacity);};
+    const int x=int(area.x),y=int(area.y),size=int(area.width);
+    DrawRectangle(x,y,size,size,color({17,32,41,255}));
+    const auto px=[&](float v){return x+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
+    const auto py=[&](float v){return y+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
+    for (const auto& ob:game.map.obstacles) {
+        const float bw=ob.size.x/(2*game.map.halfSize)*size,bh=ob.size.z/(2*game.map.halfSize)*size;
+        DrawRectangleRec({px(ob.center.x)-bw*.5f,py(ob.center.z)-bh*.5f,bw,bh},color({58,79,91,255}));
     }
-    for (const auto& point : game.match.Points()) {
-        DrawCircle(static_cast<int>(px(point.position.x)), static_cast<int>(py(point.position.z)),
-                   6.0f, OwnerColor(point.owner));
-        DrawCircleLines(static_cast<int>(px(point.position.x)), static_cast<int>(py(point.position.z)),
-                        6.6f, kWhite);
-    }
-    for (const auto& bot : game.sim.Bots()) {
-        if (bot.health <= 0) continue;
-        DrawCircle(static_cast<int>(px(bot.position.x)), static_cast<int>(py(bot.position.z)),
-                   2.2f, TeamColor(bot.team));
-    }
-    const auto& p = game.sim.Player().position;
-    DrawCircle(static_cast<int>(px(p.x)), static_cast<int>(py(p.z)), 4.6f, kGold);
-    DrawRectangleLines(x, y, size, size, {229, 239, 241, 180});
-    DrawText("TACTICAL MAP", x+4, y-21, 15, kWhite);
+    for (const auto& point:game.match.Points())
+        DrawPoly({px(point.position.x),py(point.position.z)},4,4.2f,0,color(OwnerColor(point.owner)));
+    for (const auto& bot:game.sim.Bots()) if(bot.health>0&&bot.team==f::Team::Blue)
+        DrawCircle(int(px(bot.position.x)),int(py(bot.position.z)),2.f,color(kBlue));
+    const auto& p=game.sim.Player().position;
+    DrawCircle(int(px(p.x)),int(py(p.z)),3.3f,color(kGold));
+    DrawRectangleLines(x,y,size,size,color({124,158,174,255}));
 }
 
 void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
@@ -1187,123 +1229,59 @@ void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
     }
 }
 
-void DrawHud(const GameSession& game, int w, int h, bool showHelp, bool hitmarker,
-             bool ads, int nearbyVehicle) {
-    const auto& player = game.sim.Player();
-    const int cx = w/2, cy = h/2;
-    const f::WeaponSpec& weapon = f::GetWeaponSpec(static_cast<f::WeaponId>(player.weaponIndex));
-    DrawRectangleGradientV(0,0,w,78,{14,22,29,239},{14,22,29,135});
-    DrawRectangle(20,17,3,33,kGold);
-    DrawText("FIELDLITE",33,13,22,kWhite);
-    DrawText(game.map.name.c_str(),35,43,14,kMuted);
-    const bool battle = game.match.Mode() == f::MatchMode::Battle;
-    const int blueScore = battle ? game.match.BlueTickets() : game.match.BlueFrags();
-    const int redScore = battle ? game.match.RedTickets() : game.match.RedFrags();
-    DrawText(TextFormat("%03d", blueScore), cx-152, 11, 37, kBlue);
-    DrawText(battle ? "TICKETS" : "KILLS", cx-35, 24, 18, kMuted);
-    DrawText(TextFormat("%03d", redScore), cx+88, 11, 37, kRed);
-    int left = cx-static_cast<int>(game.match.Points().size())*18;
-    for (const auto& point : game.match.Points()) {
-        DrawPoly({float(left+18),63},4,9,0,OwnerColor(point.owner));
-        if (point.contested) DrawPolyLinesEx({float(left+18),63},4,13,0,2.0f,kGold);
-        left += 36;
-    }
-    if (game.config.timeLimit > 0) {
-        if (!game.demoTimeline.CombatReady()) {
-            const int remaining = static_cast<int>(std::ceil(game.demoTimeline.PracticeRemaining()));
-            DrawText(TextFormat("PRACTICE %ds", remaining), w-285, 23, 19, kGold);
-            Panel({cx-298.0f, 90, 596, 76});
-            DrawText("PRACTICE: COMBAT STARTS SOON", cx-273, 104, 22, kWhite);
-            SmallLabel("WASD move   /   Mouse look   /   E enter or exit a vehicle",
-                       cx-273, 141, 17, kMuted);
-        } else {
-            const int remaining = static_cast<int>(std::ceil(std::max(0.0f,
-                game.config.timeLimit-game.matchTime)));
-            DrawText(TextFormat("DEMO  %d:%02d", remaining/60, remaining%60),
-                     w-260, 23, 19, remaining <= 10 ? kGold : kWhite);
-            if (game.matchTime < 6.0f) {
-                Panel({cx-274.0f, 90, 548, 47});
-                DrawText("BATTLE STARTED: HOLD MORE FLAGS", cx-248, 103, 20, kGold);
-            }
-        }
-    }
-    DrawFPS(w-100, 23);
-
-    if (player.health > 0 && game.mounted < 0) {
-        const Color color = hitmarker ? Color{250, 101, 83, 255} : kWhite;
-        const int gap = ads ? 3 : 7, spread = ads ? 10 : 16;
-        const Color shadow{0,0,0,170};
-        DrawRectangle(cx-spread-1,cy-1,spread-gap+2,3,shadow);
-        DrawRectangle(cx+gap-1,cy-1,spread-gap+2,3,shadow);
-        DrawRectangle(cx-1,cy-spread-1,3,spread-gap+2,shadow);
-        DrawRectangle(cx-1,cy+gap-1,3,spread-gap+2,shadow);
-        if (ads) DrawCircle(cx,cy,1,color);
-        DrawLine(cx-spread, cy, cx-gap, cy, color);
-        DrawLine(cx+gap, cy, cx+spread, cy, color);
-        DrawLine(cx, cy-spread, cx, cy-gap, color);
-        DrawLine(cx, cy+gap, cx, cy+spread, color);
-        if (hitmarker) {
-            DrawLine(cx-13, cy-13, cx-5, cy-5, kRed);
-            DrawLine(cx+13, cy-13, cx+5, cy-5, kRed);
-            DrawLine(cx-13, cy+13, cx-5, cy+5, kRed);
-            DrawLine(cx+13, cy+13, cx+5, cy+5, kRed);
-        }
-    }
-
-    const int mapSize=std::min(172,std::max(115,h/5));
-    DrawMinimap(game,22,h-122-mapSize-12,mapSize);
-    const Color healthColor=player.health>55 ? Color{113,217,161,255}
-                         : player.health>25 ? kGold : kRed;
-    DrawRectangle(14,h-114,245,101,{14,24,34,225});
-    DrawRectangle(14,h-114,3,101,healthColor);
-    SmallLabel("VITALS  /  SOLDIER",28,h-105,15,kMuted);
-    DrawText(TextFormat("%03d",static_cast<int>(player.health)),28,h-86,32,kWhite);
-    HudBar({112.0f,h-77.0f,133.0f,9.0f},player.health,100,healthColor);
-    SmallLabel(TextFormat("KILLS %d  /  DEATHS %d",game.sim.Score().playerKills,
-                          game.sim.Score().playerDeaths),28,h-35,15,kMuted);
-
-    DrawRectangle(w-289,h-114,275,101,{14,24,34,225});
-    DrawRectangle(w-17,h-114,3,101,player.ammo<=5?kGold:kWhite);
-    SmallLabel(player.reloadTime>0 ? "RELOADING" : weapon.name,w-274,h-105,16,kMuted);
-    DrawText(TextFormat("%02d",player.ammo),w-271,h-79,39,player.ammo<=5?kGold:kWhite);
-    DrawText(TextFormat("/ %03d",player.reserve),w-196,h-67,22,kMuted);
-    if (player.reloadTime > 0) {
-        const float fraction=1.0f-std::clamp(player.reloadTime/weapon.reloadSeconds,0.0f,1.0f);
-        HudBar({float(w-271),h-30.0f,238,5},fraction,1.0f,kGold);
-    } else SmallLabel("R RELOAD   /   1-7 SELECT",w-271,h-35,14,kMuted);
-
-    if (nearbyVehicle >= 0 && game.mounted < 0) {
-        DrawRectangle(cx-195, h-177, 390, 37, {18, 32, 42, 225});
-        DrawText(TextFormat("E  ENTER %s", f::GetVehicleSpec(game.vehicles[nearbyVehicle].type).name),
-                 cx-174, h-170, 20, kWhite);
-    }
-    if (game.mounted >= 0) {
-        const auto& v = game.vehicles[static_cast<size_t>(game.mounted)];
-        DrawRectangle(cx-222, h-155, 444, 38, {18, 32, 42, 225});
-        DrawText(TextFormat("%s  |  %d HP  |  E EXIT", f::GetVehicleSpec(v.type).name,
-                            static_cast<int>(v.health)), cx-199, h-149, 20, kWhite);
-    }
-    if (game.squadMessageTimer > 0.0f) {
-        DrawRectangle(cx-193, 99, 386, 34, {14, 26, 37, 220});
-        DrawText(TextFormat("SQUAD ORDER SENT TO %d ALLIES", game.lastSquadCount),
-                 cx-180, 105, 17, kGold);
+void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud,
+             const f::GraphicsPreferences& ui,float dt,float yaw,const f::MovementFrame& move,
+             float hit,float damage,bool single,int nearbyVehicle) {
+    const auto& player=game.sim.Player();
+    const auto& ops=player.options;
+    const auto& weapon=f::GetWeaponSpec(static_cast<f::WeaponId>(player.weaponIndex));
+    const auto attached=f::ApplyGameAttachments(static_cast<f::WeaponId>(player.weaponIndex),ops,move.aiming);
+    const bool battle=game.match.Mode()==f::MatchMode::Battle;
+    const std::string equip=std::string(move.prone?"PRONE":move.sliding?"SLIDE":move.tactical?"TACTICAL SPRINT":
+            move.sprinting?"SPRINT":move.crouched?"CROUCH":game.mounted>=0?"VEHICLE":OpticLabel(ops.optic))+
+             (ops.quiet?" / QUIET":"")+(ops.grip?" / GRIP":"")+(ops.largeMag?" / EXT":"");
+    f::CombatHudSettings settings{ui.hudScale,ui.hudOpacity,ui.hudVisible,ui.minimap,ui.compass,ui.feed};
+    f::CombatHudFrame frame;
+    frame.width=w;frame.height=h;frame.dt=dt;frame.yawRadians=yaw;frame.health=player.health;
+    frame.reticleSpread=std::clamp(3.2f+attached.spreadRadians*280.f+move.speed*.75f+
+                                  (hit>.10f?1.8f:0.f),3.f,25.f);
+    frame.damage=damage;frame.ads=move.aimBlend;frame.hit=std::clamp(hit/.16f,0.f,1.f);
+    frame.reloading=player.reloadTime>0;frame.reloadProgress=1.f-std::clamp(player.reloadTime/attached.reloadSeconds,0.f,1.f);
+    frame.ammo=player.ammo;frame.reserve=player.reserve;
+    frame.automatic=weapon.automatic&&!single;
+    frame.fireMode=frame.automatic?"AUTO":"SEMI";
+    frame.blueScore=battle?game.match.BlueTickets():game.match.BlueFrags();
+    frame.redScore=battle?game.match.RedTickets():game.match.RedFrags();
+    frame.scoreLabel=battle?"TICKETS":"KILLS";
+    frame.mapName=game.map.name.c_str();frame.weaponName=weapon.name;frame.equipment=equip.c_str();
+    hud.Draw(frame,settings);
+    if (!ui.hudVisible) return;
+    DrawMinimap(game,hud.MinimapRect(frame,settings),ui.hudOpacity);
+    if (ui.compass && damage>.10f) {
+        const auto src=game.sim.DamageSource();
+        const float bearing=std::atan2(src.x-player.position.x,src.z-player.position.z);
+        const float delta=std::remainder(yaw-bearing,2.f*PI);
+        const Vector2 direction{std::sin(delta),-std::cos(delta)};
+        const Vector2 at{w*.5f+direction.x*56,h*.5f+direction.y*56};
+        DrawTriangle({at.x-direction.y*6,at.y+direction.x*6},
+                     {at.x+direction.y*6,at.y-direction.x*6},
+                     {at.x+direction.x*10,at.y+direction.y*10},Fade(kRed,damage));
     }
     if (showHelp) {
-        DrawRectangle(16, 89, 437, 148, {16, 31, 44, 195});
-        SmallLabel("WASD MOVE     SHIFT SPRINT     CTRL CROUCH", 29, 101, 16, kWhite);
-        SmallLabel("SPACE JUMP     LMB FIRE     RMB AIM", 29, 128, 16, kWhite);
-        SmallLabel("E VEHICLE     MOUSE / 1-7 WEAPONS", 29, 155, 16, kWhite);
-        SmallLabel("Q SQUAD ORDER     H RELEASE SQUAD", 29, 182, 16, kWhite);
-        SmallLabel("ESC PAUSE     TAB SCORES     F1 HELP", 29, 209, 16, kWhite);
+        Panel({30,104,475,118});
+        SmallLabel("SHIFT sprint  /  LEFT ALT tactical sprint",42,116,17,kWhite);
+        SmallLabel("CTRL crouch  /  Z prone  /  X sprint-slide  /  SPACE vault",42,142,15,kWhite);
+        SmallLabel("B fire mode  /  I inspect  /  R reload  /  TAB scoreboard",42,168,15,kWhite);
+        SmallLabel("F1 help  /  ESC settings  /  E vehicle",42,194,16,kWhite);
     }
-    if (player.health <= 0) {
-        DrawRectangle(0, 0, w, h, {13, 18, 23, 122});
-        const char* title = "SOLDIER DOWN";
-        DrawText(title, cx-MeasureText(title, 51)/2, cy-63, 51, kWhite);
-        DrawText(TextFormat("Deploying in %.1fs", std::max(0.0f, player.respawnTime)),
-                 cx-112, cy+9, 22, kGold);
-        DrawText("Press L to change loadout after respawn", cx-214, cy+47, 18, kMuted);
-    }
+    if (nearbyVehicle>=0&&game.mounted<0)
+        DrawText(TextFormat("E  ENTER %s",f::GetVehicleSpec(game.vehicles[nearbyVehicle].type).name),
+                 w/2-135,h-104,17,kWhite);
+    if (game.map.railYard||game.config.timeLimit>0) DrawFPS(w-94,17);
+    if (game.config.timeLimit>0&&!game.demoTimeline.CombatReady())
+        DrawText(TextFormat("PRACTICE  %ds",int(std::ceil(game.demoTimeline.PracticeRemaining()))),w/2-83,123,18,kGold);
+    if (player.health<=0)
+        DrawText(TextFormat("DOWN  %.1fs  /  L LOADOUT",std::max(0.f,player.respawnTime)),w/2-145,h/2+68,20,kRed);
 }
 
 void DrawScoreboard(const GameSession& game, int w, int h) {
@@ -1444,6 +1422,7 @@ int main() {
     gSun.Init();
     gSun.SetSunDirection({-.57f,.51f,.64f});
     f::WorldVfx vfx;
+    GameCasings casings;
     float dustTick=0;
     SetWindowMinSize(1280, 720);
     SetTargetFPS(60);
@@ -1458,10 +1437,25 @@ int main() {
     int botsPerTeam = 12;
     int weaponIndex = 0;
     int spawnFlag = 0;
-    int mouseSensitivity = 6;
     int fieldOfView = 76;
     auto graphics=f::LoadGraphicsPreferences();
     auto& sceneDetail=graphics.detail;
+    auto& mouseSensitivity=graphics.mouse;
+    f::PlayerMovement locomotion;
+    f::MovementFrame move{};
+    f::CombatHud combatHud;
+    f::GameAudio audio;
+    audio.Init();
+    f::ViewmodelMotion viewMotion;
+    f::ViewmodelPose viewPose{};
+    bool prone=false,hudSettingsPage=false;
+    int armorTab=0;
+    f::WeaponOptions options{};
+    std::array<bool,f::kGameWeaponCount> singleMode{};
+    unsigned seenCombat=0;
+    float lastHealth=100,damagePulse=0;
+    bool lastMounted=false,wasAlive=true;
+    int previousWeapon=-1;
     f::MatchMode gameMode = f::MatchMode::Battle;
     std::unique_ptr<GameSession> session;
     std::vector<TroopMotion> troopMotion;
@@ -1469,7 +1463,7 @@ int main() {
     f::FireInputGate primaryFire;
     float yaw = 0.0f, pitch = 0.0f;
     int ignoreMouseFrames = 0;
-    float jumpHeight = 0.0f, verticalSpeed = 0.0f;
+
     float tracerTime = 0.0f, hitmarkerTime = 0.0f;
 
     Camera3D camera{};
@@ -1482,9 +1476,13 @@ int main() {
         troopMotion.assign(session->sim.Bots().size(), {});
         troopClock = 0.0;
         vfx.Reset();
+        casings={};
         sunRefresh={};
         dustTick=0;
-        yaw = pitch = jumpHeight = verticalSpeed = tracerTime = hitmarkerTime = 0.0f;
+        yaw=pitch=tracerTime=hitmarkerTime=0;
+        locomotion.Reset(); move={}; viewMotion.Reset(); viewPose={};
+        combatHud.Reset(); seenCombat=0; lastHealth=100; damagePulse=0;
+        prone=false; wasAlive=true; lastMounted=false; previousWeapon=-1;
 
         camera.fovy = static_cast<float>(fieldOfView);
     };
@@ -1499,14 +1497,15 @@ int main() {
         const int cx = w/2;
         const float dt = std::clamp(GetFrameTime(), 0.0f, 0.05f);
         const bool playing = screen == Screen::Playing;
+        bool viewFired=false;
+        Vector2 lookForView{};
+        if (playing) damagePulse=std::max(0.f,damagePulse-dt*1.65f);
         const int preset=f::PresetIndex(sceneDetail);
         vfx.SetPreset(preset);
-        if (playing) vfx.Update(dt);
+        if(playing){vfx.Update(dt);casings.Update(dt);}
         if (playing != cursorDisabled) {
             if (playing) {
                 DisableCursor();
-                yaw = 0.0f;
-                pitch = 0.0f;
                 ignoreMouseFrames = 3;
             } else EnableCursor();
             cursorDisabled = playing;
@@ -1518,6 +1517,9 @@ int main() {
             if (IsKeyPressed(KEY_ESCAPE)) screen = Screen::Paused;
             if (IsKeyPressed(KEY_F1)) showHelp = !showHelp;
             if (IsKeyPressed(KEY_L) && game.sim.Player().health <= 0) {
+                weaponIndex=game.sim.Player().weaponIndex;
+                options=game.sim.OptionsFor(weaponIndex);
+                armorTab=0;
                 screen = Screen::Loadout;
             }
             tracerTime = std::max(0.0f, tracerTime-dt);
@@ -1530,7 +1532,9 @@ int main() {
                 }
                 mouse.x = std::clamp(mouse.x, -70.0f, 70.0f);
                 mouse.y = std::clamp(mouse.y, -70.0f, 70.0f);
-                const float sensitivity = mouseSensitivity*0.00038f;
+                const float sensitivity = mouseSensitivity*.00038f*
+                    (1.f-move.aimBlend*(1.f-graphics.adsSensitivity));
+                lookForView={-mouse.x*sensitivity*RAD2DEG,-mouse.y*sensitivity*RAD2DEG};
                 yaw = f::YawAfterMouse(yaw, mouse.x, sensitivity);
                 pitch = std::clamp(pitch-mouse.y*sensitivity, -1.40f, 1.40f);
 
@@ -1588,21 +1592,29 @@ int main() {
                         }
                     }
                 } else if (game.sim.Player().health > 0) {
-                    f::Vec3 motion{};
-                    const f::Vec3 forward = f::HorizontalForward(yaw);
-                    const f::Vec3 right = f::HorizontalRight(yaw);
-                    if (IsKeyDown(KEY_W)) motion = f::Add(motion, forward);
-                    if (IsKeyDown(KEY_S)) motion = f::Subtract(motion, forward);
-                    if (IsKeyDown(KEY_D)) motion = f::Add(motion, right);
-                    if (IsKeyDown(KEY_A)) motion = f::Subtract(motion, right);
-                    const bool crouch = IsKeyDown(KEY_LEFT_CONTROL) || IsKeyDown(KEY_C);
-                    const float speed = crouch ? 3.15f : IsKeyDown(KEY_LEFT_SHIFT) ? 9.2f : 6.1f;
-                    game.sim.MovePlayer(f::Scale(f::Normalize(motion), dt*speed));
-                    if (jumpHeight <= 0.0f && !crouch && IsKeyPressed(KEY_SPACE)) verticalSpeed = 6.7f;
-                    jumpHeight = std::max(0.0f, jumpHeight+verticalSpeed*dt);
-                    verticalSpeed -= 18.0f*dt;
-                    if (jumpHeight <= 0.0f) verticalSpeed = 0.0f;
-                    game.sim.SetPlayerElevation(jumpHeight-(crouch ? 0.52f : 0.0f));
+                    f::MovementInput input{};
+                    input.forward=f::HorizontalForward(yaw);
+                    const f::Vec3 right=f::HorizontalRight(yaw);
+                    if (IsKeyDown(KEY_W)) input.wish=f::Add(input.wish,input.forward);
+                    if (IsKeyDown(KEY_S)) input.wish=f::Subtract(input.wish,input.forward);
+                    if (IsKeyDown(KEY_D)) input.wish=f::Add(input.wish,right);
+                    if (IsKeyDown(KEY_A)) input.wish=f::Subtract(input.wish,right);
+                    if (IsKeyPressed(KEY_Z)) prone=!prone;
+                    input.prone=prone;
+                    input.sprint=IsKeyDown(KEY_LEFT_SHIFT);
+                    input.tactical=IsKeyDown(KEY_LEFT_ALT);
+                    input.crouch=IsKeyDown(KEY_LEFT_CONTROL)||IsKeyDown(KEY_C);
+                    input.slide=IsKeyDown(KEY_X);
+                    input.jumpPressed=IsKeyPressed(KEY_SPACE);
+                    input.aiming=IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
+                    move=locomotion.Step(dt,input,game.sim.Player().position,game.sim.Obstacles(),game.map.halfSize);
+                    if (move.overridesPosition) game.sim.SetPlayerPosition(move.vaultPosition);
+                    else {
+                        game.sim.MovePlayer(move.displacement);
+                        auto p=game.sim.Player().position;
+                        p.y=1.65f+move.eyeOffset;
+                        game.sim.SetPlayerPosition(p);
+                    }
                     if (IsKeyPressed(KEY_R)) game.sim.ReloadPlayer();
                     if (IsKeyPressed(KEY_H)) game.sim.ClearSquadOrders();
                     if (IsKeyPressed(KEY_Q)) {
@@ -1631,8 +1643,7 @@ int main() {
                     const float wheel = GetMouseWheelMove();
                     if (std::fabs(wheel) > 0.01f) {
                         int next = game.sim.Player().weaponIndex+(wheel < 0 ? 1 : -1);
-                        if (next < 0) next = 6;
-                        if (next > 6) next = 0;
+                        next=(next+f::WeaponCount())%f::WeaponCount();
                         game.sim.SelectWeapon(next);
                     }
                     if (IsKeyPressed(KEY_E)) {
@@ -1644,19 +1655,24 @@ int main() {
                     }
                     const f::WeaponSpec& weapon = f::GetWeaponSpec(
                         static_cast<f::WeaponId>(game.sim.Player().weaponIndex));
-                    const bool trigger = primaryDown &&
-                        (weapon.automatic || IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
-                    if (trigger && game.demoTimeline.CombatReady()) {
+                    const int equipped=game.sim.Player().weaponIndex;
+                    if (weapon.automatic && IsKeyPressed(KEY_B)) singleMode[equipped]=!singleMode[equipped];
+                    const bool trigger=primaryDown &&
+                        ((weapon.automatic&&!singleMode[equipped])||IsMouseButtonPressed(MOUSE_BUTTON_LEFT));
+                    if (trigger&&!move.vaulting&&!move.sliding&&!move.tactical&&game.demoTimeline.CombatReady()) {
                         const f::Vec3 direction{
                             std::sin(yaw)*std::cos(pitch), std::sin(pitch),
                             std::cos(yaw)*std::cos(pitch)
                         };
                         const f::Vec3 origin = game.sim.Player().position;
-                        const f::ShotResult shot = game.sim.FirePlayer(origin, direction);
+                        const f::ShotResult shot = game.sim.FirePlayer(origin,direction,move.aiming);
                         if (shot.fired) {
                             if (weapon.projectileSpeed <= 0.0f)
                                 game.DamageVehicleRay(origin, direction,
                                                       weapon.damage, f::Team::Blue);
+                            viewFired=true;
+                            audio.Play(equipped,game.sim.Player().options.quiet);
+                            if(equipped!=6) casings.Spawn(V(origin),V(f::HorizontalRight(yaw)),V(direction));
                             AddShotLook(vfx,game,shot,origin,direction,weapon.projectileSpeed>0.0f);
                             tracerTime = 0.085f;
                             if (shot.hit) hitmarkerTime = 0.16f;
@@ -1688,9 +1704,40 @@ int main() {
         if (session) {
             const auto& game = *session;
             const auto& player = game.sim.Player();
-            camera.fovy += ((screen == Screen::Playing && game.mounted < 0 &&
-                             IsMouseButtonDown(MOUSE_BUTTON_RIGHT) ? 49.0f :
-                             static_cast<float>(fieldOfView))-camera.fovy)*std::min(1.0f, dt*11.0f);
+            const bool alive=player.health>0;
+            const bool mounted=game.mounted>=0;
+            if (alive!=wasAlive || mounted!=lastMounted) {
+                locomotion.Reset(); move={}; viewMotion.Reset(); prone=false;
+                wasAlive=alive; lastMounted=mounted;
+            }
+            if (player.health<lastHealth) damagePulse=1;
+            lastHealth=player.health;
+            for (unsigned i=std::max(seenCombat+1,game.sim.LastCombatEvent()>15?game.sim.LastCombatEvent()-15:1u);
+                 i<=game.sim.LastCombatEvent();++i) {
+                const auto& event=game.sim.CombatFeed()[(i-1)%16];
+                const std::string actor=event.attackerIsPlayer?"YOU":event.attacker==f::Team::Blue?"BLUE SQUAD":"RED SQUAD";
+                const std::string victim=event.victimIsPlayer?"YOU":
+                    std::string(event.attacker==f::Team::Blue?"RED ":"BLUE ")+std::to_string(event.victimBot+1);
+                combatHud.AddFeed(actor.c_str(),victim.c_str(),TeamColor(event.attacker));
+            }
+            seenCombat=game.sim.LastCombatEvent();
+            const auto wi=static_cast<f::WeaponId>(player.weaponIndex);
+            const auto loadout=f::ApplyGameAttachments(wi,player.options,false);
+            const float blend=mounted?0.f:move.aimBlend;
+            camera.fovy+=((float(fieldOfView)+(f::GameAimFov(wi,player.options)-fieldOfView)*blend)
+                           -camera.fovy)*std::min(1.0f,dt*11.f);
+            f::ViewmodelInput motion{};
+            motion.speed=std::clamp(move.speed/10.f,0.f,1.f);
+            motion.lookYaw=lookForView.x; motion.lookPitch=lookForView.y;
+            motion.reloading=player.reloadTime>0.f;
+            motion.reload=1.f-std::clamp(player.reloadTime/loadout.reloadSeconds,0.f,1.f);
+            motion.aiming=move.aiming; motion.crouching=move.crouched||move.prone;
+            motion.grounded=!move.vaulting&&move.eyeOffset<=.09f;
+            motion.fired=viewFired;
+            motion.equipped=player.weaponIndex!=previousWeapon;
+            motion.inspect=playing&&!mounted&&IsKeyPressed(KEY_I);
+            if(playing) viewPose=viewMotion.Update(dt,motion);
+            previousWeapon=player.weaponIndex;
             if (game.mounted >= 0) {
                 const auto& vehicle = game.vehicles[static_cast<size_t>(game.mounted)];
                 const f::Vec3 forward = f::HorizontalForward(vehicle.yaw);
@@ -1698,10 +1745,11 @@ int main() {
                 camera.position = V(f::Subtract(f::Add(base, {0, 5.0f, 0}), f::Scale(forward, 9.5f)));
                 camera.target = V(f::Add(base, f::Scale(forward, 4.0f)));
             } else {
-                camera.position = V(player.position);
+                camera.position=V(player.position);
+                if (graphics.cameraShake) camera.position.y+=move.bob-move.landing;
                 const f::Vec3 look{std::sin(yaw)*std::cos(pitch), std::sin(pitch),
                                    std::cos(yaw)*std::cos(pitch)};
-                camera.target = V(f::Add(player.position, look));
+                camera.target=Vector3Add(camera.position,V(look));
             }
         }
 
@@ -1777,6 +1825,7 @@ int main() {
             if (sunActive) gSun.EndReceivers();
             DrawProjectiles(game);
             vfx.Draw(camera,preset);
+            casings.Draw();
             EndMode3D();
             if (buffered) {
                 visual.End(preset);
@@ -1785,14 +1834,13 @@ int main() {
             }
             if (screen==Screen::Playing) {
                 BeginMode3D(camera);
-                DrawFirstPersonWeapon(game,camera,yaw,pitch,
-                                      IsMouseButtonDown(MOUSE_BUTTON_RIGHT),tracerTime>0);
+                DrawFirstPersonWeapon(game,camera,yaw,pitch,viewPose,tracerTime>0);
                 EndMode3D();
             }
             if (screen == Screen::Playing) {
                 DrawWorldLabels(game, camera, h);
-                DrawHud(game, w, h, showHelp, hitmarkerTime > 0,
-                        IsMouseButtonDown(MOUSE_BUTTON_RIGHT), NearestEnterableVehicle(game));
+                DrawHud(game,w,h,showHelp,combatHud,graphics,dt,yaw,move,hitmarkerTime,damagePulse,
+                        singleMode[game.sim.Player().weaponIndex],NearestEnterableVehicle(game));
                 if (IsKeyDown(KEY_TAB)) DrawScoreboard(game, w, h);
             } else {
                 DrawRectangle(0, 0, w, h, {13, 22, 33, 170});
@@ -1827,7 +1875,7 @@ int main() {
             }
             if (UiButton({static_cast<float>(pageX+5), h/2+122.0f, 352, 65},
                          "EXIT", false, 25)) running = false;
-            SmallLabel("Tactical AI  /  Capture points  /  Vehicles  /  Seven weapons",
+            SmallLabel("Tactical AI  /  Capture points  /  Vehicles  /  37 profiles",
                        pageX+5, h-75, 17, {193, 213, 223, 255});
         }
         if (screen == Screen::Setup) {
@@ -1878,35 +1926,54 @@ int main() {
         if (screen == Screen::Loadout && session) {
             DrawMenuHeader("DEPLOYMENT", "Choose a weapon and a friendly spawn point",
                            pageX, 55);
-            Panel({static_cast<float>(pageX), 175.0f, 650, static_cast<float>(h-260)});
-            Panel({static_cast<float>(pageX+671), 175.0f, 482, static_cast<float>(h-260)});
-            SmallLabel("WEAPONS", pageX+24, 197, 22, kWhite);
-            const int weaponStride = std::clamp((h-365)/7, 47, 64);
-            for (int i = 0; i < f::WeaponCount(); ++i) {
-                const f::WeaponSpec& weapon = f::GetWeaponSpec(static_cast<f::WeaponId>(i));
-                const float y = 237.0f + i*weaponStride;
-                if (y+weaponStride-4 > h-119) break;
-                if (UiButton({static_cast<float>(pageX+22), y, 604,
-                              static_cast<float>(weaponStride-6)},
-                             TextFormat("%d   %s     [%d rounds]", i+1, weapon.name,
-                                        weapon.magazine), weaponIndex == i, 21)) weaponIndex = i;
+            const int rightX=pageX+654;
+            Panel({float(pageX),153,635,float(h-243)});
+            Panel({float(rightX),153,475,float(h-243)});
+            constexpr const char* tabs[]={"STARTER","ASSAULT","SMG","SUPPORT","PRECISION","SHOTGUN","SIDEARM"};
+            for (int i=0;i<7;++i) {
+                if (UiButton({float(pageX+12+i*87),171,83,38},tabs[i],armorTab==i,13)) armorTab=i;
             }
-            SmallLabel("FRIENDLY POSITIONS", pageX+698, 197, 21, kWhite);
-            int n = 0;
-            for (const auto& point : session->match.Points()) {
-                if (point.owner != 0) { ++n; continue; }
-                const int buttonY = 242+n*62;
-                if (UiButton({static_cast<float>(pageX+693), static_cast<float>(buttonY),
-                              436, 53}, point.name.c_str(), spawnFlag == n, 19)) spawnFlag = n;
-                ++n;
+            constexpr int starts[]={0,7,15,21,25,30,33};
+            constexpr int ends[]={7,15,21,25,30,33,37};
+            const int first=starts[armorTab],last=ends[armorTab];
+            const int stride=std::min(57,std::max(32,(h-330)/8));
+            for (int i=first;i<last;++i) {
+                const auto& spec=f::GetWeaponSpec(static_cast<f::WeaponId>(i));
+                if (UiButton({float(pageX+17),223.f+(i-first)*stride,600,float(stride-4)},
+                             TextFormat("%s   /   %d  /  %s",spec.name,spec.magazine,spec.automatic?"AUTO":"SEMI"),
+                             weaponIndex==i,19)) {weaponIndex=i;options=session->sim.OptionsFor(i);}
             }
-            SmallLabel("Only captured blue flags can be used.", pageX+697, h-223, 18);
+            const auto kit=f::ApplyGameAttachments(static_cast<f::WeaponId>(weaponIndex),options,false);
+            SmallLabel(TextFormat("%s  /  %s",kit.name,f::ClassName(f::ClassOf(static_cast<f::WeaponId>(weaponIndex)))),
+                       rightX+19,168,18,kGold);
+            SmallLabel(TextFormat("GAME STATS   POWER %d   /   CAPACITY %d",int(kit.damage),kit.magazine),
+                       rightX+19,193,15,kMuted);
+            for (int i=0;i<4;++i)
+                if(UiButton({float(rightX+15+i*113),217,106,38},OpticLabel(static_cast<f::Optic>(i)),int(options.optic)==i,16))
+                    options.optic=static_cast<f::Optic>(i);
+            if(UiButton({float(rightX+15),266,140,38},"QUIET",options.quiet,17))options.quiet=!options.quiet;
+            if(UiButton({float(rightX+164),266,140,38},"GRIP",options.grip,17))options.grip=!options.grip;
+            if(UiButton({float(rightX+313),266,140,38},"EXT. MAG",options.largeMag,17))options.largeMag=!options.largeMag;
+            constexpr const char* paints[]={"GRAY","FOREST","ICE","SAND"};
+            for(int i=0;i<4;++i)
+                if(UiButton({float(rightX+15+i*113),315,106,34},paints[i],options.paint==i,15))options.paint=i;
+            SmallLabel("FRIENDLY SPAWN",rightX+19,369,18,kWhite);
+            int next=0;
+            for (size_t i=0;i<session->match.Points().size();++i) {
+                const auto& point=session->match.Points()[i];
+                if(point.owner!=0) continue;
+                if(UiButton({float(rightX+16),396.f+next*40,438,34},point.name.c_str(),spawnFlag==int(i),16))spawnFlag=int(i);
+                ++next;
+            }
+            SmallLabel("Licensed game meshes and original arcade balance.",rightX+16,h-112,14,kMuted);
             if (UiButton({static_cast<float>(pageX), static_cast<float>(h-72), 330, 58},
                          "BACK", false, 23)) screen = session->hasDeployed
                              ? Screen::Paused : Screen::Setup;
             if (UiButton({static_cast<float>(pageX+769), static_cast<float>(h-72),
                           385, 58}, "DEPLOY NOW", true, 25)) {
-                session->Deploy(spawnFlag, weaponIndex);
+                session->Deploy(spawnFlag,weaponIndex);
+                session->sim.EquipOptions(options);
+                locomotion.Reset();move={};viewMotion.Reset();prone=false;
                 enterPlaying();
             }
         }
@@ -1914,8 +1981,11 @@ int main() {
             DrawText("PAUSED", cx-140, h/2-254, 59, kWhite);
             if (UiButton({cx-209.0f, h/2-142.0f, 418, 67}, "RESUME", true, 27))
                 enterPlaying();
-            if (UiButton({cx-209.0f, h/2-62.0f, 418, 63}, "CHANGE LOADOUT", false, 23))
-                screen = Screen::Loadout;
+            if (UiButton({cx-209.0f, h/2-62.0f, 418, 63}, "CHANGE LOADOUT", false, 23)) {
+                weaponIndex=session->sim.Player().weaponIndex;
+                options=session->sim.OptionsFor(weaponIndex);armorTab=0;
+                screen=Screen::Loadout;
+            }
             if (UiButton({cx-209.0f, h/2+13.0f, 418, 63}, "SETTINGS", false, 23)) {
                 settingsReturn = Screen::Paused;
                 screen = Screen::Settings;
@@ -1928,6 +1998,32 @@ int main() {
         if (screen == Screen::Settings) {
             DrawMenuHeader("SETTINGS", "Mouse, field of view and graphics detail", pageX, h/2-275);
             Panel({static_cast<float>(pageX),h/2-143.0f,660,465});
+            if(UiButton({float(pageX+335),h/2-190.f,323,39},
+                         hudSettingsPage?"GRAPHICS SETTINGS":"HUD / CONTROLS",true,18))
+                hudSettingsPage=!hudSettingsPage;
+            if(hudSettingsPage) {
+                const auto saved=[&]{f::SaveGraphicsPreferences(graphics);};
+                const int start=pageX+30;
+                SmallLabel(TextFormat("HUD SCALE  %d%%",int(graphics.hudScale*100+.5f)),start,h/2-109,21,kWhite);
+                if(UiButton({float(start+347),h/2-119.f,88,37},"-",false,22)){graphics.hudScale=std::max(.7f,graphics.hudScale-.1f);saved();}
+                if(UiButton({float(start+447),h/2-119.f,88,37},"+",false,22)){graphics.hudScale=std::min(1.3f,graphics.hudScale+.1f);saved();}
+                SmallLabel(TextFormat("HUD OPACITY  %d%%",int(graphics.hudOpacity*100+.5f)),start,h/2-56,21,kWhite);
+                if(UiButton({float(start+347),h/2-66.f,88,37},"-",false,22)){graphics.hudOpacity=std::max(.35f,graphics.hudOpacity-.1f);saved();}
+                if(UiButton({float(start+447),h/2-66.f,88,37},"+",false,22)){graphics.hudOpacity=std::min(1.f,graphics.hudOpacity+.1f);saved();}
+                SmallLabel(TextFormat("ADS SENSITIVITY  %d%%",int(graphics.adsSensitivity*100+.5f)),start,h/2-4,21,kWhite);
+                if(UiButton({float(start+347),h/2-14.f,88,37},"-",false,22)){graphics.adsSensitivity=std::max(.25f,graphics.adsSensitivity-.05f);saved();}
+                if(UiButton({float(start+447),h/2-14.f,88,37},"+",false,22)){graphics.adsSensitivity=std::min(1.f,graphics.adsSensitivity+.05f);saved();}
+                struct Toggle{const char* title;bool* value;};
+                Toggle toggle[]={{"HUD",&graphics.hudVisible},{"MINIMAP",&graphics.minimap},
+                    {"COMPASS",&graphics.compass},{"KILL FEED",&graphics.feed},{"CAMERA MOTION",&graphics.cameraShake}};
+                for(int k=0;k<5;++k){
+                    auto& t=toggle[k];
+                    if(UiButton({float(start+(k%2)*304),h/2+57.f+(k/2)*49,285,40},
+                                TextFormat("%s  %s",t.title,*t.value?"ON":"OFF"),*t.value,17)){
+                        *t.value=!*t.value;saved();
+                    }
+                }
+            } else {
             SmallLabel("FIELD OF VIEW", pageX+35, h/2-110, 23, kWhite);
             DrawText(TextFormat("%d", fieldOfView), pageX+297, h/2-58, 30, kGold);
             if (UiButton({static_cast<float>(pageX+33), h/2-61.0f, 70, 57}, "-", false, 28))
@@ -1937,9 +2033,9 @@ int main() {
             SmallLabel("MOUSE SENSITIVITY", pageX+35, h/2+23, 23, kWhite);
             DrawText(TextFormat("%d / 10", mouseSensitivity), pageX+285, h/2+80, 28, kGold);
             if (UiButton({static_cast<float>(pageX+33), h/2+77.0f, 70, 57}, "-", false, 28))
-                mouseSensitivity = std::max(1, mouseSensitivity-1);
+                {mouseSensitivity=std::max(1,mouseSensitivity-1);f::SaveGraphicsPreferences(graphics);}
             if (UiButton({static_cast<float>(pageX+542), h/2+77.0f, 80, 57}, "+", false, 28))
-                mouseSensitivity = std::min(10, mouseSensitivity+1);
+                {mouseSensitivity=std::min(10,mouseSensitivity+1);f::SaveGraphicsPreferences(graphics);}
             static constexpr std::array<const char*,4> names{"LOW","MEDIUM","HIGH","ULTRA"};
             static constexpr std::array<const char*,4> descriptions{
                 "Direct render, short detail range, fewer particles",
@@ -1964,6 +2060,7 @@ int main() {
                          graphics.waterReflections?"WATER REFLECTIONS: ON":"WATER REFLECTIONS: OFF",graphics.waterReflections,15)) {
                 graphics.waterReflections=!graphics.waterReflections;
                 f::SaveGraphicsPreferences(graphics);
+            }
             }
             if (UiButton({float(pageX),h/2+331.0f,660,46},"BACK",true,24))
                 screen = settingsReturn;
@@ -2035,6 +2132,7 @@ int main() {
     gAtmosphere.Unload();
     gSun.Unload();
     gWater.Unload();
+    audio.Unload();
     gImportedAssets.Unload();
     CloseWindow();
     return EXIT_SUCCESS;

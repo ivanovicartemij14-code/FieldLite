@@ -103,6 +103,13 @@ Simulation::Simulation(Scenario scenario)
     if (player_.weaponIndex < 0 || player_.weaponIndex >= WeaponCount()) player_.weaponIndex = 0;
     weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
     respawnPoint_ = player_.position;
+    diverseBots_=scenario.diverseBots;
+    if (diverseBots_) {
+        for (size_t i=0;i<bots_.size();++i) {
+            bots_[i].weaponIndex=7+static_cast<int>((i*11)%30);
+            bots_[i].ammo=GetWeaponSpec(static_cast<WeaponId>(bots_[i].weaponIndex)).magazine;
+        }
+    }
 }
 
 Simulation Simulation::CreateDefault() {
@@ -162,6 +169,8 @@ Vec3 Simulation::TryMove(Vec3 position, Vec3 delta, float radius) const {
     return position;
 }
 
+bool Simulation::CanOccupy(float x,float z) const { return !Collides(x,z,kPlayerRadius); }
+
 void Simulation::MovePlayer(Vec3 delta) {
     if (player_.health <= 0) return;
     player_.position = TryMove(player_.position, delta, kPlayerRadius);
@@ -190,7 +199,7 @@ bool Simulation::LineOfSight(Vec3 start, Vec3 end) const {
 }
 
 bool Simulation::ReloadPlayer() {
-    const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+    const auto spec=ApplyGameAttachments(static_cast<WeaponId>(player_.weaponIndex),player_.options,false);
     if (player_.health <= 0 || player_.reloadTime > 0 || player_.ammo >= spec.magazine || player_.reserve <= 0) return false;
     player_.reloadTime = spec.reloadSeconds;
     return true;
@@ -200,11 +209,45 @@ void Simulation::SelectWeapon(int index) {
     if (index < 0 || index >= WeaponCount() || player_.weaponIndex == index) return;
     weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
     player_.weaponIndex = index;
+    player_.options=weaponOptions_[static_cast<size_t>(index)];
     const auto ammo = weaponAmmo_[static_cast<size_t>(index)];
     player_.ammo = ammo.ammo;
     player_.reserve = ammo.reserve;
     player_.reloadTime = 0.0f;
     player_.fireCooldown = 0.0f;
+}
+
+WeaponOptions Simulation::OptionsFor(int index) const {
+    return index>=0 && index<WeaponCount()?weaponOptions_[static_cast<size_t>(index)]:WeaponOptions{};
+}
+void Simulation::EquipOptions(WeaponOptions options) {
+    if (ClassOf(static_cast<WeaponId>(player_.weaponIndex))==WeaponClass::Launcher) {
+        options.optic=Optic::Iron;
+        options.quiet=options.grip=options.largeMag=false;
+    }
+    options.paint=std::clamp(options.paint,0,3);
+    const auto i=static_cast<size_t>(player_.weaponIndex);
+    player_.options=options;
+    weaponOptions_[i]=options;
+    const int cap=ApplyGameAttachments(static_cast<WeaponId>(player_.weaponIndex),options,false).magazine;
+    if (player_.ammo>cap) {player_.reserve+=player_.ammo-cap; player_.ammo=cap;}
+    player_.reloadTime=0;
+    weaponAmmo_[i]={player_.ammo,player_.reserve};
+}
+void Simulation::RecordCombatEvent(Team team,bool attackerPlayer,bool victimPlayer,int victim) {
+    ++combatId_;
+    feed_[static_cast<size_t>((combatId_-1)%16)]={combatId_,team,attackerPlayer,victimPlayer,victim};
+}
+void Simulation::HurtPlayer(float amount,Vec3 source) {
+    if(player_.health<=0 || amount<=0) return;
+    damageSource_=source;
+    player_.health=std::max(0.0f,player_.health-amount);
+    if(player_.health<=0){
+        player_.respawnTime=3.0f;
+        ++score_.playerDeaths;
+        ++score_.red;
+        RecordCombatEvent(Team::Red,false,true,-1);
+    }
 }
 
 void Simulation::SetTeamObjective(Team team, Vec3 location) {
@@ -250,16 +293,17 @@ void Simulation::DamageBot(int index, float damage, Team attacker, bool isPlayer
         bot.respawnTime = kBotRespawnSeconds;
         if (attacker == Team::Blue) ++score_.blue;
         else ++score_.red;
+        RecordCombatEvent(attacker,isPlayer,false,index);
         if (isPlayer) ++score_.playerKills;
     }
 }
 
-ShotResult Simulation::FirePlayer(Vec3 origin, Vec3 direction) {
+ShotResult Simulation::FirePlayer(Vec3 origin,Vec3 direction,bool aiming) {
     ShotResult result{};
     if (player_.health <= 0 || player_.ammo <= 0 || player_.fireCooldown > 0 || player_.reloadTime > 0) return result;
     const Vec3 ray = Normalize(direction);
     if (Length(ray) < 0.001f) return result;
-    const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+    const auto spec=ApplyGameAttachments(static_cast<WeaponId>(player_.weaponIndex),player_.options,aiming);
     --player_.ammo;
     player_.fireCooldown = spec.fireInterval;
     result.fired = true;
@@ -342,15 +386,10 @@ ShotResult Simulation::FireVehicleWeapon(Vec3 origin, Vec3 direction, float dama
     if (attacker == Team::Red && player_.health > 0) {
         const float playerHit = RaySphere(origin, ray, Add(player_.position, {0, -0.5f, 0}), 0.65f);
         if (playerHit < nearest) {
-            player_.health = std::max(0.0f, player_.health-damage);
-            result.hit = true;
-            result.impact = Add(origin, Scale(ray, playerHit));
-            if (player_.health <= 0) {
-                result.killed = true;
-                player_.respawnTime = 3.0f;
-                ++score_.playerDeaths;
-                ++score_.red;
-            }
+            HurtPlayer(damage,origin);
+            result.hit=true;
+            result.impact=Add(origin,Scale(ray,playerHit));
+            result.killed=player_.health<=0;
         }
     }
     return result;
@@ -387,13 +426,7 @@ void Simulation::TickProjectiles(float dt) {
             if (projectile.team == Team::Red && player_.health > 0) {
                 const float fromPlayer = Length(Subtract(player_.position, projectile.position));
                 if (fromPlayer < projectile.splashRadius) {
-                    player_.health = std::max(0.0f, player_.health -
-                        projectile.damage * (1.0f-fromPlayer/projectile.splashRadius));
-                    if (player_.health <= 0) {
-                        player_.respawnTime = 3.0f;
-                        ++score_.playerDeaths;
-                        ++score_.red;
-                    }
+                    HurtPlayer(projectile.damage*(1.0f-fromPlayer/projectile.splashRadius),projectile.position);
                 }
             }
             for (size_t botIndex = 0; botIndex < bots_.size(); ++botIndex) {
@@ -428,7 +461,7 @@ void Simulation::TickSmall(float dt) {
         player_.reloadTime -= dt;
         if (player_.reloadTime <= 0) {
             player_.reloadTime = 0;
-            const int magazine = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex)).magazine;
+            const int magazine=ApplyGameAttachments(static_cast<WeaponId>(player_.weaponIndex),player_.options,false).magazine;
             const int transfer = std::min(magazine-player_.ammo, player_.reserve);
             player_.ammo += transfer;
             player_.reserve -= transfer;
@@ -439,7 +472,7 @@ void Simulation::TickSmall(float dt) {
         if (player_.respawnTime <= 0) {
             player_.health = 100;
             player_.position = respawnPoint_;
-            const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+            const auto spec=ApplyGameAttachments(static_cast<WeaponId>(player_.weaponIndex),player_.options,false);
             player_.ammo = spec.magazine;
             player_.reserve = spec.reserve;
             weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
@@ -458,10 +491,17 @@ void Simulation::TickSmall(float dt) {
                 bot.health = 100;
                 bot.fireCooldown = 0.5f;
                 bot.respawnTime = 0;
+                bot.botReload=0;
+                if(diverseBots_) bot.ammo=GetWeaponSpec(static_cast<WeaponId>(bot.weaponIndex)).magazine;
             }
             continue;
         }
         bot.fireCooldown = std::max(0.0f, bot.fireCooldown-dt);
+        const auto& botKit=GetWeaponSpec(static_cast<WeaponId>(bot.weaponIndex));
+        if(bot.botReload>0) {
+            bot.botReload=std::max(0.0f,bot.botReload-dt);
+            if(bot.botReload==0) bot.ammo=botKit.magazine;
+        }
         Vec3 target{};
         int targetBot = -1;
         bool targetPlayer = false;
@@ -500,7 +540,10 @@ void Simulation::TickSmall(float dt) {
         const Vec3 flatDelta = {target.x-bot.position.x, 0, target.z-bot.position.z};
         const float flatDistance = Length(flatDelta);
         const bool pursuingObjective = hasObjective && !engageEnemy;
-        if (flatDistance > (pursuingObjective ? 1.25f : 9.5f)) {
+        const float spacing = !diverseBots_ ? 9.5f : ClassOf(static_cast<WeaponId>(bot.weaponIndex))==WeaponClass::Precision
+                                             ? 13.0f : ClassOf(static_cast<WeaponId>(bot.weaponIndex))==WeaponClass::Shotgun
+                                             ? 6.0f : 9.0f;
+        if (flatDistance > (pursuingObjective ? 1.25f : spacing)) {
             bot.navigationCooldown -= dt;
             if (bot.navigationCooldown <= 0.0f) {
                 bot.navigationDirection = NavigateTowards(bot.position, target, obstacles_, mapHalfSize_, kBotRadius);
@@ -515,18 +558,17 @@ void Simulation::TickSmall(float dt) {
             bot.position = TryMove(bot.position, Scale(right, dt*1.8f*strafe), kBotRadius);
         }
 
-        if (pursuingObjective || bot.fireCooldown > 0 || nearestDistance > 37.0f || !LineOfSight(eye, target)) continue;
-        bot.fireCooldown = 0.85f + 0.13f*(static_cast<float>(i%4));
-        if (targetPlayer) {
-            player_.health = std::max(0.0f, player_.health-9.0f);
-            if (player_.health <= 0) {
-                player_.respawnTime = 3.0f;
-                ++score_.playerDeaths;
-                ++score_.red;
-            }
-        } else {
-            DamageBot(targetBot, 13.0f, bot.team, false);
-        }
+        const float maxEngagement=diverseBots_?std::clamp(botKit.range*.27f,13.0f,48.0f):37.0f;
+        if(pursuingObjective || bot.fireCooldown>0 || bot.botReload>0 ||
+           nearestDistance>maxEngagement || !LineOfSight(eye,target)) continue;
+        bot.fireCooldown=diverseBots_ ? std::clamp(.65f+botKit.fireInterval*.55f,.71f,1.35f)
+                                        +.08f*static_cast<float>(i%4)
+                                      :.85f+.13f*static_cast<float>(i%4);
+        const float balance=diverseBots_?std::clamp(botKit.damage*.23f+
+            (botKit.pellets>1?4.7f:0.0f),7.3f,14.4f):13.0f;
+        if(diverseBots_ && --bot.ammo<=0) bot.botReload=botKit.reloadSeconds*.7f;
+        if(targetPlayer) HurtPlayer(diverseBots_?balance*.77f:9.0f,eye);
+        else DamageBot(targetBot,balance,bot.team,false);
     }
 }
 

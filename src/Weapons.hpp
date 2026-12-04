@@ -4,7 +4,12 @@
 
 namespace fieldlite {
 
-enum class WeaponId { Rifle = 0, SMG, Pistol, Sniper, LMG, Shotgun, Launcher };
+enum class WeaponId { Rifle=0,SMG,Pistol,Sniper,LMG,Shotgun,Launcher };
+enum class WeaponClass { Assault, Submachine, Support, Precision, Shotgun, Sidearm, Launcher };
+WeaponClass ClassOf(WeaponId id);
+const char* ClassName(WeaponClass category);
+float GameVisualKick(WeaponId id);
+
 
 struct WeaponSpec {
     const char* name;
@@ -22,6 +27,8 @@ struct WeaponSpec {
 };
 
 const WeaponSpec& GetWeaponSpec(WeaponId id);
+WeaponSpec ApplyGameAttachments(WeaponId id,WeaponOptions options,bool aiming);
+float GameAimFov(WeaponId id,WeaponOptions options);
 int WeaponCount();
 
 // Seeded, deterministic direction within the weapon's spread cone.

@@ -27,6 +27,20 @@ struct Obstacle {
     Vec3 size;
 };
 
+inline constexpr int kGameWeaponCount=37;
+enum class Optic { Iron, Dot, Holographic, Scope };
+struct WeaponOptions {
+    Optic optic=Optic::Iron;
+    bool quiet=false, grip=false, largeMag=false;
+    int paint=0;
+};
+struct CombatEvent {
+    unsigned id=0;
+    Team attacker=Team::Blue;
+    bool attackerIsPlayer=false, victimIsPlayer=false;
+    int victimBot=-1;
+};
+
 struct PlayerState {
     Vec3 position{0.0f, 1.65f, -32.0f}; // camera/eye position
     float health = 100.0f;
@@ -36,6 +50,7 @@ struct PlayerState {
     float reloadTime = 0.0f;
     float respawnTime = 0.0f;
     int weaponIndex = 0;
+    WeaponOptions options{};
 };
 
 struct BotState {
@@ -50,6 +65,9 @@ struct BotState {
     Vec3 navigationDirection{};
     bool hasSquadOrder = false;
     Vec3 squadObjective{};
+    int weaponIndex=0;
+    int ammo=0;
+    float botReload=0;
 };
 
 struct ScoreState {
@@ -64,6 +82,7 @@ struct Scenario {
     std::vector<BotState> bots;
     std::vector<Obstacle> obstacles;
     float mapHalfSize = 45.0f;
+    bool diverseBots=false;
 };
 
 struct ShotResult {
@@ -95,13 +114,16 @@ public:
 
     void Tick(float seconds);
     void MovePlayer(Vec3 delta);
+    bool CanOccupy(float x,float z) const;
     void SetPlayerPosition(Vec3 location);
     void SetPlayerElevation(float metersAboveGround);
     bool ReloadPlayer();
-    ShotResult FirePlayer(Vec3 origin, Vec3 direction);
+    ShotResult FirePlayer(Vec3 origin,Vec3 direction,bool aiming=false);
     ShotResult FireVehicleWeapon(Vec3 origin, Vec3 direction, float damage,
                                  float blastRadius = 0.0f, Team attacker = Team::Blue);
     void SelectWeapon(int index);
+    WeaponOptions OptionsFor(int index) const;
+    void EquipOptions(WeaponOptions options);
     void SetTeamObjective(Team team, Vec3 location);
     void ClearTeamObjective(Team team);
     int CommandSquad(Vec3 location, float maxRadius = 25.0f, int maxFollowers = 4);
@@ -113,6 +135,9 @@ public:
     const std::vector<BotState>& Bots() const { return bots_; }
     const std::vector<Obstacle>& Obstacles() const { return obstacles_; }
     const ScoreState& Score() const { return score_; }
+    const std::array<CombatEvent,16>& CombatFeed() const { return feed_; }
+    unsigned LastCombatEvent() const { return combatId_; }
+    Vec3 DamageSource() const { return damageSource_; }
     const std::vector<ProjectileState>& Projectiles() const { return projectiles_; }
     const std::vector<ExplosionState>& Explosions() const { return explosions_; }
 
@@ -121,9 +146,16 @@ private:
     std::vector<BotState> bots_;
     std::vector<Obstacle> obstacles_;
     float mapHalfSize_ = 45.0f;
+    bool diverseBots_=false;
     ScoreState score_;
     struct AmmoState { int ammo = 0; int reserve = 0; };
-    std::array<AmmoState, 7> weaponAmmo_{};
+    std::array<AmmoState,kGameWeaponCount> weaponAmmo_{};
+    std::array<WeaponOptions,kGameWeaponCount> weaponOptions_{};
+    std::array<CombatEvent,16> feed_{};
+    unsigned combatId_=0;
+    Vec3 damageSource_{};
+    void RecordCombatEvent(Team team,bool attackerPlayer,bool victimPlayer,int victim);
+    void HurtPlayer(float amount,Vec3 source);
     std::vector<ProjectileState> projectiles_;
     std::vector<ExplosionState> explosions_;
     Vec3 respawnPoint_{0.0f, 1.65f, -32.0f};
