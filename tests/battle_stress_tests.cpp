@@ -36,15 +36,16 @@ int main() {
     MatchState match(points, {});
 
     const auto start = std::chrono::steady_clock::now();
-    for (int frame = 0; frame < 180; ++frame) {
+    constexpr int frames=1200;
+    for (int frame = 0; frame < frames; ++frame) {
         simulation.Tick(1.0f/60.0f);
         match.Tick(1.0f/60.0f, simulation.Player().position, simulation.Player().health > 0, simulation.Bots());
     }
     const auto end = std::chrono::steady_clock::now();
     const double elapsedMs = std::chrono::duration<double, std::milli>(end-start).count();
-    std::cout << "48-bot, 180-frame CPU-only simulation: " << elapsedMs
-              << " ms total, " << elapsedMs/180.0 << " ms/frame (not a graphical FPS benchmark)\n";
-    if (simulation.Bots().size() != 48 || match.Points().size() != 5) return EXIT_FAILURE;
+    std::cout << "48-bot, "<<frames<<"-frame CPU-only simulation: " << elapsedMs
+              << " ms total, " << elapsedMs/double(frames) << " ms/frame (not a graphical FPS benchmark)\n";
+    if (simulation.Bots().size() != 48 || match.Points().size() != map.controlPoints.size()) return EXIT_FAILURE;
     for (const auto& bot : simulation.Bots()) {
         if (!std::isfinite(bot.position.x) || !std::isfinite(bot.position.z)) return EXIT_FAILURE;
     }

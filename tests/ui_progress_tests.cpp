@@ -15,5 +15,10 @@ int main() {
     const auto c=flui::ReadCareer(validCareer);
     if(c.rounds!=10||c.wins!=6||c.kills!=153||c.deaths!=89) return 4;
     if(flui::ReadCareer(malformed).rounds!=0||flui::ReadCareer(missing).rounds!=0) return 5;
+    std::istringstream kitData("7 2 1 1 1 3\n36 3 0 0 1 2\n-1 0 1 1 1 0\n8 90 1 1 1 0");
+    const auto kits=flui::ReadKits(kitData);
+    if(kits[7].optic!=fieldlite::Optic::Holographic||!kits[7].quiet||!kits[7].grip||
+       !kits[7].largeMag||kits[7].paint!=3||kits[36].optic!=fieldlite::Optic::Scope) return 6;
+    if(kits[8].quiet||kits[0].largeMag) return 7;
     std::cout<<"Meridian preference migration and career validation passed\n";
 }

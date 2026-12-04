@@ -161,13 +161,13 @@ void TestJumpElevationAffectsEnemyVisibility() {
     auto s = Duel();
     s.obstacles.push_back({{0.0f, 0.85f, 5.0f}, {3.0f, 1.7f, 1.0f}});
     Simulation ground(s);
-    ground.Tick(0.12f);
+    ground.Tick(0.34f);
     Check(ground.Player().health == 100.0f, "grounded player protected behind low cover");
 
     Simulation jumping(s);
     jumping.SetPlayerElevation(1.2f);
     Check(jumping.Player().position.y > 2.8f, "jump updates physical player eye height");
-    jumping.Tick(0.12f);
+    jumping.Tick(0.34f);
     Check(jumping.Player().health < 100.0f, "jumping above cover also exposes player to bot fire");
 }
 
@@ -288,6 +288,77 @@ void TestNearbySquadCanReceiveOrder() {
     for (const auto& bot : sim.Bots()) Check(!bot.hasSquadOrder, "squad order can be cleared");
 }
 
+void TestVisibleEnemyWinsOverHiddenCloserEnemy() {
+    Scenario s;
+    s.player.position={0,1.65f,10};
+    s.obstacles={{{2,1.5f,0},{.5f,3,2}}};
+    BotState observer;
+    observer.position=observer.spawn={0,0,0};
+    BotState decoy;
+    decoy.team=Team::Blue;
+    decoy.position=decoy.spawn={4,0,0};
+    s.bots={observer,decoy};
+    Simulation sim(s);
+    sim.Tick(.08f);
+    Check(sim.Player().health==100, "bot does not fire instantly at newly exposed player");
+    sim.Tick(.40f);
+    Check(sim.Player().health<100 && sim.Bots()[1].health==100,
+          "bot targets visible enemy rather than closer enemy behind a wall");
+}
+
+void TestCharacterBodiesAndSeparation() {
+    Scenario s;
+    s.player.position={0,1.65f,0};
+    BotState ally;
+    ally.team=Team::Blue;
+    ally.position=ally.spawn={0,0,2};
+    s.bots={ally};
+    Simulation sim(s);
+    sim.MovePlayer({0,0,3});
+    Check(sim.Player().position.z<1.2f, "on-foot player cannot pass through an active bot");
+    sim.SetPlayerBodyEnabled(false);
+    sim.MovePlayer({0,0,3});
+    Check(sim.Player().position.z>3.5f, "seated players do not use on-foot collision");
+    sim.SetPlayerBodyEnabled(true);
+    sim.SetPlayerPosition({0,1.65f,2});
+    sim.MovePlayer({1,0,0});
+    Check(sim.Player().position.x>.95f, "player can exit an overlapping spawn");
+    sim.SetPlayerPosition({0,3.8f,0});
+    sim.MovePlayer({0,0,3});
+    Check(sim.Player().position.z>2.95f, "sufficient vertical clearance bypasses bot bodies");
+
+    s.player.position={0,1.65f,-20};
+    s.bots.push_back(ally);
+    s.bots[1].position=s.bots[1].spawn={0,0,3};
+    Simulation squad(s);
+    squad.SetTeamObjective(Team::Blue,{0,0,12});
+    for (int n=0;n<150;++n) {
+        squad.Tick(1.0f/60);
+        Check(Length(Subtract(squad.Bots()[0].position,squad.Bots()[1].position))>.87f,
+              "advancing bots do not enter each other's body space");
+    }
+    const auto front=squad.Bots()[1].position;
+    Check(front.z>9, "body collision and separation still allow objective advances");
+}
+
+void TestTeamObjectiveSectors() {
+    Scenario s;
+    s.player.position={0,1.65f,-22};
+    for (int i=0;i<3;++i) {
+        BotState ally;
+        ally.team=Team::Blue;
+        ally.position=ally.spawn={static_cast<float>(i*3-3),0,-7};
+        s.bots.push_back(ally);
+    }
+    const std::vector<Vec3> objectives={{-12,0,9},{0,0,12},{12,0,9}};
+    Simulation sim(s);
+    sim.SetTeamObjectives(Team::Blue,objectives);
+    sim.Tick(5.0f);
+    for (size_t i=0;i<objectives.size();++i)
+        Check(Length(Subtract(sim.Bots()[i].position,objectives[i]))<1.3f,
+              "team members advance to different stable objective sectors");
+}
+
 } // namespace
 
 int main() {
@@ -308,6 +379,9 @@ int main() {
     TestObjectiveBotNavigatesAroundBarrier();
     TestVehicleGunsAreDamagingAndRespectCover();
     TestNearbySquadCanReceiveOrder();
+    TestVisibleEnemyWinsOverHiddenCloserEnemy();
+    TestCharacterBodiesAndSeparation();
+    TestTeamObjectiveSectors();
     if (failures) {
         std::cerr << failures << " tests failed\n";
         return EXIT_FAILURE;

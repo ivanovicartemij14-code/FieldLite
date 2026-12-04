@@ -83,29 +83,64 @@ void TestPresetCatalogAndMetadata() {
           "invalid map indices use a safe deterministic default");
 }
 
-void TestIronJunction() {
+void TestExpandedSectorsAndRoutes() {
     const auto names = MapNames();
-    const auto map = MakeMapPreset(2);
-    Check(names.size() == 3 && names.back() == "Iron Junction" &&
-          map.name == names.back(), "third arena is available through the map catalog");
-    Check(!map.hasWater && map.controlPoints.size() == 5,
-          "rail yard is inland with five objectives");
-    constexpr float stepSize = 0.4f, radius = 0.45f;
-    for (const Vec3 base : {map.blueSpawn, map.redSpawn}) {
-        Check(IsClear(base, map.obstacles, map.halfSize, radius), "rail yard base is clear");
-        for (const auto& flag : map.controlPoints) {
-            Vec3 position = base;
-            bool clear = true;
-            for (int step = 0; step < 420 && DistanceXZ(position, flag.position) > 0.6f; ++step) {
-                const Vec3 direction = NavigateTowards(position, flag.position,
-                                                        map.obstacles, map.halfSize, radius);
-                if (DistanceXZ(direction, {}) < 0.0001f) break;
-                position.x += stepSize * direction.x;
-                position.z += stepSize * direction.z;
-                clear &= IsClear(position, map.obstacles, map.halfSize, radius);
+    constexpr float oldHalf[] = {50,58,54};
+    Check(names.size() == 3 && names.back() == "Iron Junction",
+          "three original arenas remain in the catalog");
+    if (names.size()!=3) return;
+    for (int i=0; i<3; ++i) {
+        const auto map=MakeMapPreset(i);
+        const float former=oldHalf[i];
+        Check(map.name==names[static_cast<size_t>(i)],"expanded layout keeps its catalog index");
+        Check(map.halfSize>=1.45f*former && map.halfSize<=1.60f*former,
+              map.name+" has materially larger bounds without unbounded wilderness");
+        Check(map.controlPoints.size()==7,map.name+" has seven active objectives");
+        Check(map.obstacles.size()>=30,map.name+" has meaningful additional sightline cover");
+        Check((i==1)==map.hasWater && (i==2)==map.railYard,
+              map.name+" keeps its water/rail identity and render selection");
+        for (size_t j=0;j<map.obstacles.size();++j) {
+            const auto& a=map.obstacles[j];
+            const bool inside=std::fabs(a.center.x)+a.size.x*.5f < map.halfSize &&
+                              std::fabs(a.center.z)+a.size.z*.5f < map.halfSize;
+            Check(inside,map.name+" solid cover remains inside the playable bounds");
+            for (size_t k=j+1;k<map.obstacles.size();++k) {
+                const auto& b=map.obstacles[k];
+                const bool distinct=std::fabs(a.center.x-b.center.x) >= (a.size.x+b.size.x)*.5f-.01f ||
+                                    std::fabs(a.center.z-b.center.z) >= (a.size.z+b.size.z)*.5f-.01f;
+                Check(distinct,map.name+" solid cover footprints do not overlap");
             }
-            Check(clear && DistanceXZ(position, flag.position) <= 0.6f,
-                  "both teams can reach rail yard flag " + flag.name);
+        }
+        for (const Vec3 base : {map.blueSpawn,map.redSpawn}) {
+            Check(IsClear(base,map.obstacles,map.halfSize,1.3f),
+                  map.name+" team base is clear of cover and boundary");
+            Check(std::max(std::fabs(base.x),std::fabs(base.z))>former,
+                  map.name+" team deployment uses expanded space");
+            for (const auto& flag : map.controlPoints) {
+                for (float radius : {0.45f,1.2f}) {
+                    Vec3 position=base;
+                    bool routeClear=true;
+                    constexpr float stepSize=.45f;
+                    for (int step=0; step<580 && DistanceXZ(position,flag.position)>.60f; ++step) {
+                        const Vec3 direction=NavigateTowards(position,flag.position,
+                            map.obstacles,map.halfSize,radius);
+                        if (DistanceXZ(direction,{})<.0001f) break;
+                        position.x+=stepSize*direction.x;
+                        position.z+=stepSize*direction.z;
+                        routeClear &= IsClear(position,map.obstacles,map.halfSize,radius);
+                    }
+                    Check(routeClear && DistanceXZ(position,flag.position)<=.60f,
+                          map.name+" both infantry and vehicle-width paths reach "+flag.name);
+                }
+            }
+        }
+        if (map.controlPoints.size()==7) {
+            for (size_t j=5;j<7;++j) {
+                const auto& outer=map.controlPoints[j];
+                Check(outer.initialOwner==-1 &&
+                     std::max(std::fabs(outer.position.x),std::fabs(outer.position.z))>=former*.94f,
+                     map.name+" annex objective is neutral and makes the expanded sector worth visiting");
+            }
         }
     }
 }
@@ -171,7 +206,7 @@ void TestImpassableBarrierAndBlockedGoal() {
 
 int main() {
     TestPresetCatalogAndMetadata();
-    TestIronJunction();
+    TestExpandedSectorsAndRoutes();
     TestDirectAndDegenerateNavigation();
     TestDetourAroundCover();
     TestImpassableBarrierAndBlockedGoal();
