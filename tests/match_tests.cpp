@@ -135,6 +135,20 @@ void TestOutcomeReasonsAndFreshMatch() {
           reset.blueFrags == 0 && reset.redFrags == 0, "a new match has clean scores");
 }
 
+void TestHardpointRotatesAndScoresOnlyUncontestedPresence() {
+    auto first=Point(-1),second=Point(-1);second.position={28,0,0};
+    MatchState mode({first,second},{MatchMode::Hardpoint,100,4,1,5,4});
+    auto rival=BotState{};rival.team=Team::Red;rival.position={0,0,0};
+    mode.RecordDeath(Team::Red);
+    Check(mode.ActiveHardpoint()==0&&mode.BlueZone()==0,"kills don't score the hardpoint");
+    mode.Tick(1,{0,0,0},true,{rival});
+    Check(mode.Points()[0].contested&&mode.BlueZone()==0&&mode.RedZone()==0,"contested hardpoint freezes scoring");
+    mode.Tick(3,{0,0,0},true,{});
+    Check(mode.BlueZone()==3&&mode.ActiveHardpoint()==1,"sector rotates at its timer");
+    mode.Tick(2,{28,0,0},true,{});
+    Check(mode.Winner()==0&&mode.Outcome().blueZone==5,"zone time wins the match");
+}
+
 } // namespace
 
 int main() {
@@ -147,6 +161,7 @@ int main() {
     TestSkirmishScoreLimit();
     TestFriendlyFlagSpawn();
     TestOutcomeReasonsAndFreshMatch();
+    TestHardpointRotatesAndScoresOnlyUncontestedPresence();
     if (failed) { std::cerr << failed << " tests failed\n"; return EXIT_FAILURE; }
     std::cout << "All match tests passed\n";
     return EXIT_SUCCESS;

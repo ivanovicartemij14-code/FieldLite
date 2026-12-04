@@ -6,6 +6,8 @@
 #include <iostream>
 #include <set>
 #include <string>
+#include <array>
+#include <tuple>
 
 using namespace fieldlite;
 
@@ -33,7 +35,7 @@ bool Near(float a, float b, float tolerance = 0.00001f) {
 }
 
 void TestSevenPlayableWeapons() {
-    Check(WeaponCount() == 37, "catalog preserves seven originals and adds thirty profiles");
+    Check(WeaponCount() == 67, "catalog adds thirty original arcade profiles without removing the previous thirty-seven");
     const WeaponId ids[] = {WeaponId::Rifle, WeaponId::SMG, WeaponId::Pistol,
                             WeaponId::Sniper, WeaponId::LMG, WeaponId::Shotgun,
                             WeaponId::Launcher};
@@ -59,12 +61,20 @@ void TestSevenPlayableWeapons() {
 }
 
 void TestNewLoadouts() {
-    std::set<std::string> names, art;
+    std::set<std::string> names, originalArt, art;
+    std::set<std::tuple<int,float,float,float,float,float,int,bool>> arcadeSignatures;
+    std::array<int,7> classCounts{};
     for(int id=0;id<WeaponCount();++id) {
         const auto key=static_cast<WeaponId>(id);
         const auto& spec=GetWeaponSpec(key);
         names.insert(spec.name);
-        if(id>=7) art.insert(kViewKeys[id]);
+        if(id<37) originalArt.insert(kViewKeys[id]);
+        else {
+            art.insert(kViewKeys[id]);
+            ++classCounts[static_cast<std::size_t>(ClassOf(key))];
+            arcadeSignatures.emplace(spec.magazine,spec.damage,spec.fireInterval,spec.reloadSeconds,
+                                     spec.range,spec.spreadRadians,spec.pellets,spec.automatic);
+        }
         Simulation s=Simulation::CreateDefault();
         s.SelectWeapon(id);
         const int before=s.Player().ammo;
@@ -82,7 +92,10 @@ void TestNewLoadouts() {
                         "capacity and aiming modifiers affect the game");
     }
     Check(int(names.size())==WeaponCount(),"all named profiles are unique");
-    Check(art.size()==30&&!art.count(""),"thirty distinct art keys for new profiles");
+    Check(art.size()==30&&!art.count(""),"thirty distinct art keys for the expansion");
+    for(const auto& key:art) Check(!originalArt.count(key),"expansion art does not reuse an old art key");
+    Check(arcadeSignatures.size()==30,"expansion arcade profiles have unique gameplay values");
+    for(std::size_t i=0;i<6;++i) Check(classCounts[i]>0,"every regular role has expansion entries");
 }
 
 void TestWeaponRolesAreDistinct() {

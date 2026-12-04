@@ -359,6 +359,45 @@ void TestTeamObjectiveSectors() {
               "team members advance to different stable objective sectors");
 }
 
+void TestBreakableCoverChangesCollisionAndSight() {
+    Scenario s;
+    s.player.position={0,1.65f,-7};
+    s.obstacles.push_back({{0,.9f,0},{2,1.8f,1},50.f});
+    s.obstacles.push_back({{8,1,0},{2,2,2},0.f});
+    Simulation sim(s);
+    Check(!sim.CanOccupy(0,0)&&!sim.LineOfSight({0,1,-7},{0,1,6}),"intact cover is solid and opaque");
+    sim.FireVehicleWeapon({0,1,-7},{0,0,1},30,0,Team::Blue);
+    Check(sim.Obstacles().size()==2,"first protected hit doesn't erase the cover");
+    sim.FireVehicleWeapon({0,1,-7},{0,0,1},30,0,Team::Blue);
+    Check(sim.CanOccupy(0,0)&&sim.LineOfSight({0,1,-7},{0,1,6}),"destroyed cover opens a real passage");
+    Check(sim.LastCoverEvent()==1&&sim.Obstacles().size()==1,"only the breakable item emits a destruction event");
+    sim.FireVehicleWeapon({8,1,-7},{0,0,1},999,0,Team::Blue);
+    Check(!sim.CanOccupy(8,0)&&sim.LastCoverEvent()==1,"structural concrete remains solid");
+    Check(sim.LastShotEvent()==3,"fire sound events follow actual resolved shots");
+}
+void TestRaisedFloorElevationAndRayOcclusion() {
+    Scenario s;
+    s.floor=[](float,float z){return std::max(0.f,3.f-.3f*std::fabs(z));};
+    Simulation sim(s);
+    sim.SetPlayerPosition({0,1.65f,0});sim.SetPlayerElevation(.15f);
+    Check(std::fabs(sim.Player().position.y-4.8f)<.002f,"standing and jumping lift relative to terrain");
+    Check(!sim.LineOfSight({0,1,-8},{0,1,8})&&sim.LineOfSight({0,4,-8},{0,4,8}),"hill blocks low sight but not high sight");
+}
+
+void TestUnifiedTraceCannotHitVehicleAndInfantryWithOneRay() {
+    Scenario scene;
+    scene.player.position={0,1.65f,-8};
+    auto enemy=BotState{};enemy.team=Team::Red;enemy.position={0,0,9};enemy.spawn=enemy.position;
+    scene.bots.push_back(enemy);
+    Simulation sim(scene);
+    sim.SetVehicleTarget(4,{{0,1.4f,1},2,Team::Red,true});
+    const auto direct=sim.FireVehicleWeapon({0,1.4f,-8},{0,0,1},25,0,Team::Blue);
+    Check(direct.hitVehicleIndex==4&&direct.hitBotIndex<0&&sim.Bots()[0].health==100,"the nearest vehicle blocks the infantry target");
+    Check(sim.TakeVehicleDamage(4)==25&&sim.TakeVehicleDamage(4)==0,"damage events are consumed exactly once");
+    const auto infantry=sim.FireVehicleWeapon({0,1.4f,4},{0,0,1},25,0,Team::Blue);
+    Check(infantry.hitBotIndex==0&&infantry.hitVehicleIndex<0,"a later ray with unobstructed infantry hits that target");
+}
+
 } // namespace
 
 int main() {
@@ -382,6 +421,9 @@ int main() {
     TestVisibleEnemyWinsOverHiddenCloserEnemy();
     TestCharacterBodiesAndSeparation();
     TestTeamObjectiveSectors();
+    TestBreakableCoverChangesCollisionAndSight();
+    TestRaisedFloorElevationAndRayOcclusion();
+    TestUnifiedTraceCannotHitVehicleAndInfantryWithOneRay();
     if (failures) {
         std::cerr << failures << " tests failed\n";
         return EXIT_FAILURE;

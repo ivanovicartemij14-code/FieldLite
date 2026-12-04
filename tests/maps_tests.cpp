@@ -85,7 +85,8 @@ void TestPresetCatalogAndMetadata() {
 
 void TestExpandedSectorsAndRoutes() {
     const auto names = MapNames();
-    constexpr float oldHalf[] = {50,58,54};
+    constexpr float oldHalf[] = {76,87,82};
+    constexpr float requiredHalf[] = {88,100,95};
     Check(names.size() == 3 && names.back() == "Iron Junction",
           "three original arenas remain in the catalog");
     if (names.size()!=3) return;
@@ -93,10 +94,10 @@ void TestExpandedSectorsAndRoutes() {
         const auto map=MakeMapPreset(i);
         const float former=oldHalf[i];
         Check(map.name==names[static_cast<size_t>(i)],"expanded layout keeps its catalog index");
-        Check(map.halfSize>=1.45f*former && map.halfSize<=1.60f*former,
+        Check(map.halfSize==requiredHalf[i] && map.halfSize>=1.14f*former && map.halfSize<=1.24f*former,
               map.name+" has materially larger bounds without unbounded wilderness");
         Check(map.controlPoints.size()==7,map.name+" has seven active objectives");
-        Check(map.obstacles.size()>=30,map.name+" has meaningful additional sightline cover");
+        Check(map.obstacles.size()>=44,map.name+" has meaningful additional sightline cover");
         Check((i==1)==map.hasWater && (i==2)==map.railYard,
               map.name+" keeps its water/rail identity and render selection");
         for (size_t j=0;j<map.obstacles.size();++j) {
@@ -111,17 +112,22 @@ void TestExpandedSectorsAndRoutes() {
                 Check(distinct,map.name+" solid cover footprints do not overlap");
             }
         }
+        if(map.hasWater) for(float side : {-1.f,1.f}) {
+            for(float z=-map.halfSize+2.3f;z<=map.halfSize-2.3f;z+=.5f)
+                Check(IsClear({side*(map.halfSize-2.3f),0,z},map.obstacles,map.halfSize,1.9f),
+                      map.name+" full-length outer boat lanes stay clear");
+        }
         for (const Vec3 base : {map.blueSpawn,map.redSpawn}) {
             Check(IsClear(base,map.obstacles,map.halfSize,1.3f),
                   map.name+" team base is clear of cover and boundary");
-            Check(std::max(std::fabs(base.x),std::fabs(base.z))>former,
-                  map.name+" team deployment uses expanded space");
+            Check(std::max(std::fabs(base.x),std::fabs(base.z))>=former-10.f,
+                  map.name+" team deployment serves the expanded sectors");
             for (const auto& flag : map.controlPoints) {
                 for (float radius : {0.45f,1.2f}) {
                     Vec3 position=base;
                     bool routeClear=true;
                     constexpr float stepSize=.45f;
-                    for (int step=0; step<580 && DistanceXZ(position,flag.position)>.60f; ++step) {
+                    for (int step=0; step<760 && DistanceXZ(position,flag.position)>.60f; ++step) {
                         const Vec3 direction=NavigateTowards(position,flag.position,
                             map.obstacles,map.halfSize,radius);
                         if (DistanceXZ(direction,{})<.0001f) break;
@@ -142,6 +148,51 @@ void TestExpandedSectorsAndRoutes() {
                      map.name+" annex objective is neutral and makes the expanded sector worth visiting");
             }
         }
+    }
+}
+
+void TestTerrainProfiles() {
+    const MapPreset flat;
+    Check(MapGroundHeight(flat,17,-8)==0.0f,"synthetic/legacy presets keep a flat floor");
+    const TerrainStyle styles[]={TerrainStyle::GraniteRidge,TerrainStyle::TidalQuays,
+                                 TerrainStyle::IronEmbankments};
+    const float minimumPeak[]={3.2f,1.3f,1.8f};
+    const float maximumGrade[]={.90f,.65f,.63f};
+    for (int i=0;i<3;++i) {
+        const auto m=MakeMapPreset(i);
+        Check(m.terrain==styles[i],m.name+" has a distinct authored terrain style");
+        Check(m.landmarks.size()>=2,m.name+" has at least two authored landmark anchors");
+        Check(m.terrainPadHeights.size()==m.obstacles.size(),m.name+" precomputes each structural pad");
+        float maxGrade=0.0f,peak=0.0f,maxAsymmetry=0.0f;
+        constexpr float cell=1.0f;
+        for (float x=-m.halfSize;x<m.halfSize;x+=cell) {
+            for (float z=-m.halfSize;z<m.halfSize;z+=cell) {
+                const float y=MapGroundHeight(m,x,z);
+                const float grade=std::hypot(MapGroundHeight(m,x+cell,z)-y,
+                                              MapGroundHeight(m,x,z+cell)-y)/cell;
+                peak=std::max(peak,y);
+                maxGrade=std::max(maxGrade,grade);
+                maxAsymmetry=std::max(maxAsymmetry,std::fabs(y-MapGroundHeight(m,-x,-z)));
+            }
+        }
+        Check(peak>=minimumPeak[i],m.name+" contains meaningfully elevated accessible routes");
+        Check(maxGrade<=maximumGrade[i],m.name+" graded passes contain no sudden terrain cliffs");
+        Check(maxAsymmetry<.0002f,m.name+" terrain retains balanced mirrored elevations");
+        Check(MapGroundHeight(m,0,0)<.001f&&MapGroundHeight(m,m.halfSize,40)==0.0f,
+              m.name+" central road and outer boundary remain at the base level");
+        const auto onGround=[&](Vec3 p) {
+            return std::fabs(p.y-MapGroundHeight(m,p.x,p.z)) < .0002f;
+        };
+        Check(onGround(m.blueSpawn)&&onGround(m.redSpawn),m.name+" both spawns match terrain");
+        for (const auto& flag:m.controlPoints)
+            Check(onGround(flag.position),m.name+" flag "+flag.name+" matches terrain");
+        for (const auto& mark:m.landmarks)
+            Check(onGround(mark.position),m.name+" landmark bases match terrain");
+        for (const auto& cover:m.obstacles)
+            for (float dx : {-.5f,.5f}) for (float dz : {-.5f,.5f})
+                Check(onGround({cover.center.x+dx*cover.size.x,cover.center.y-cover.size.y*.5f,
+                                cover.center.z+dz*cover.size.z}),
+                      m.name+" all four cover corners land on one level structural pad");
     }
 }
 
@@ -207,6 +258,7 @@ void TestImpassableBarrierAndBlockedGoal() {
 int main() {
     TestPresetCatalogAndMetadata();
     TestExpandedSectorsAndRoutes();
+    TestTerrainProfiles();
     TestDirectAndDegenerateNavigation();
     TestDetourAroundCover();
     TestImpassableBarrierAndBlockedGoal();

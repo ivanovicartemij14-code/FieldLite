@@ -20,5 +20,10 @@ int main() {
     if(kits[7].optic!=fieldlite::Optic::Holographic||!kits[7].quiet||!kits[7].grip||
        !kits[7].largeMag||kits[7].paint!=3||kits[36].optic!=fieldlite::Optic::Scope) return 6;
     if(kits[8].quiet||kits[0].largeMag) return 7;
+    flui::Career progress;const int gain=progress.CompleteMatch(true,12,2);
+    if(gain!=254||progress.Rank()!=2||progress.RankProgress()!=4||progress.wins!=1)return 8;
+    std::istringstream extendedCareer("1 1 12 2 254 810 9 2");
+    const auto full=flui::ReadCareer(extendedCareer);
+    if(full.bestRange!=810||full.bestChain!=9||full.courseRuns!=2||full.xp!=254)return 9;
     std::cout<<"Meridian preference migration and career validation passed\n";
 }
