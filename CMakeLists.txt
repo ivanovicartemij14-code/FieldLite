@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FieldLite VERSION 0.13.0 LANGUAGES C CXX)
+project(FieldLite VERSION 2.0.0 LANGUAGES C CXX)
 
 if(MSVC)
     # All targets, including raylib's dependencies, use /MT or /MTd.
@@ -24,6 +24,8 @@ FetchContent_MakeAvailable(raylib)
 
 add_library(fieldlite_core STATIC
     src/Simulation.cpp
+    src/GameSession.cpp
+    src/TrainingRange.cpp
     src/Maps.cpp
     src/Match.cpp
     src/Vehicles.cpp
@@ -76,14 +78,20 @@ if(BUILD_TESTING)
     add_executable(environment_model_tests tests/environment_model_tests.c)
     target_include_directories(environment_model_tests PRIVATE "${raylib_SOURCE_DIR}/src/external")
     file(GLOB environment_models CONFIGURE_DEPENDS "${FIELDLITE_ASSET_DIR}/nature/*.glb" "${FIELDLITE_ASSET_DIR}/iron/*.glb"
-         "${FIELDLITE_ASSET_DIR}/troops/*.glb" "${FIELDLITE_ASSET_DIR}/scenery/*.glb" "${FIELDLITE_ASSET_DIR}/viewmodels/*.glb")
+         "${FIELDLITE_ASSET_DIR}/troops/*.glb" "${FIELDLITE_ASSET_DIR}/scenery/*.glb" "${FIELDLITE_ASSET_DIR}/viewmodels/*.glb" "${FIELDLITE_ASSET_DIR}/vehicles/*.glb")
     add_test(NAME environment_models COMMAND environment_model_tests ${environment_models})
     add_executable(simulation_tests tests/simulation_tests.cpp)
     target_link_libraries(simulation_tests PRIVATE fieldlite_core)
     add_test(NAME simulation_tests COMMAND simulation_tests)
-    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input player_movement viewmodel_motion ui_progress)
+    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input player_movement viewmodel_motion ui_progress training_range game_session)
         add_executable(${component}_tests tests/${component}_tests.cpp)
         target_link_libraries(${component}_tests PRIVATE fieldlite_core)
+        add_test(NAME ${component}_tests COMMAND ${component}_tests)
+    endforeach()
+    foreach(component IN ITEMS weather spatial_audio)
+        add_executable(${component}_tests tests/${component}_tests.cpp)
+        target_include_directories(${component}_tests PRIVATE src)
+        target_link_libraries(${component}_tests PRIVATE raylib)
         add_test(NAME ${component}_tests COMMAND ${component}_tests)
     endforeach()
     add_executable(battle_stress_tests tests/battle_stress_tests.cpp)
