@@ -1,5 +1,6 @@
-# FieldLite 0.12.0 для Windows x64
+# FieldLite 0.13.0 для Windows x64
 
+Новые размеры карт, изменения ботов и исправления текстур: [CROSSWIND.md](CROSSWIND.md).
 Изменения интерфейса и управление описаны в [MERIDIAN.md](MERIDIAN.md).
 FieldLite — самостоятельная low-poly игра, вдохновлённая Ravenfield.
 
