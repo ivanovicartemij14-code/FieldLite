@@ -1,6 +1,7 @@
 #pragma once
 
 #include <array>
+#include <functional>
 #include <vector>
 
 namespace fieldlite {
@@ -25,9 +26,10 @@ enum class Team { Blue, Red };
 struct Obstacle {
     Vec3 center;
     Vec3 size;
+    float structure=0; // 0 is permanent cover; positive values can be depleted.
 };
 
-inline constexpr int kGameWeaponCount=37;
+inline constexpr int kGameWeaponCount=67;
 enum class Optic { Iron, Dot, Holographic, Scope };
 struct WeaponOptions {
     Optic optic=Optic::Iron;
@@ -88,6 +90,7 @@ struct Scenario {
     std::vector<Obstacle> obstacles;
     float mapHalfSize = 45.0f;
     bool diverseBots=false;
+    std::function<float(float,float)> floor;
 };
 
 struct ShotResult {
@@ -96,6 +99,7 @@ struct ShotResult {
     bool killed = false;
     int hitBotIndex = -1;
     Vec3 impact{};
+    int hitVehicleIndex=-1;
 };
 
 struct ProjectileState {
@@ -110,7 +114,12 @@ struct ProjectileState {
 struct ExplosionState {
     Vec3 position{};
     float age = 0.0f;
+    float radius=0;
+    unsigned serial=0;
 };
+struct VehicleTarget {Vec3 center{};float radius=0;Team team=Team::Red;bool active=false;};
+struct SoundShot { Vec3 origin{}; int weapon=0; bool quiet=false,local=false; };
+struct CoverBreak { Vec3 at{}; unsigned serial=0; };
 
 class Simulation {
 public:
@@ -121,6 +130,7 @@ public:
     void MovePlayer(Vec3 delta);
     void SetPlayerBodyEnabled(bool enabled) { playerBodyEnabled_=enabled; }
     bool CanOccupy(float x,float z) const;
+    float GroundAt(float x,float z) const {return floor_?floor_(x,z):0.f;}
     void SetPlayerPosition(Vec3 location);
     void SetPlayerElevation(float metersAboveGround);
     bool ReloadPlayer();
@@ -128,6 +138,12 @@ public:
     ShotResult FireVehicleWeapon(Vec3 origin, Vec3 direction, float damage,
                                  float blastRadius = 0.0f, Team attacker = Team::Blue);
     void SelectWeapon(int index);
+    void ClearVehicleTargets(){vehicleTargets_.fill({});}
+    void SetVehicleTarget(size_t i,VehicleTarget target){if(i<vehicleTargets_.size())vehicleTargets_[i]=target;}
+    float TakeVehicleDamage(size_t i) {
+        if(i>=vehicleDamage_.size())return 0;
+        const float damage=vehicleDamage_[i];vehicleDamage_[i]=0;return damage;
+    }
     WeaponOptions OptionsFor(int index) const;
     void EquipOptions(WeaponOptions options);
     void SetTeamObjective(Team team, Vec3 location);
@@ -137,6 +153,7 @@ public:
     void ClearSquadOrders();
     void SetRespawnPoint(Vec3 location);
     bool LineOfSight(Vec3 start, Vec3 end) const;
+    Vec3 TraceWorld(Vec3 origin,Vec3 direction,float limit)const;
 
     const PlayerState& Player() const { return player_; }
     const std::vector<BotState>& Bots() const { return bots_; }
@@ -147,12 +164,25 @@ public:
     Vec3 DamageSource() const { return damageSource_; }
     const std::vector<ProjectileState>& Projectiles() const { return projectiles_; }
     const std::vector<ExplosionState>& Explosions() const { return explosions_; }
+    const std::array<SoundShot,64>& ShotEvents() const {return shotEvents_;}
+    unsigned LastShotEvent() const {return shotEventId_;}
+    const std::array<CoverBreak,16>& CoverEvents() const {return coverEvents_;}
+    unsigned LastCoverEvent() const {return coverEventId_;}
 
 private:
     PlayerState player_;
     std::vector<BotState> bots_;
     std::vector<Obstacle> obstacles_;
     float mapHalfSize_ = 45.0f;
+    std::function<float(float,float)> floor_;
+    std::array<SoundShot,64> shotEvents_{};
+    std::array<VehicleTarget,24> vehicleTargets_{};
+    std::array<float,24> vehicleDamage_{};
+    int NearestVehicle(Vec3 origin,Vec3 direction,Team attacker,float& limit) const;
+    std::array<CoverBreak,16> coverEvents_{};
+    unsigned shotEventId_=0,coverEventId_=0,blastSerial_=0;
+    void NoteShot(Vec3 origin,int weapon,bool quiet,bool local);
+    void DamageStructure(size_t index,float amount);
     bool diverseBots_=false;
     ScoreState score_;
     struct AmmoState { int ammo = 0; int reserve = 0; };
@@ -175,7 +205,7 @@ private:
     bool Collides(float x, float z, float radius) const;
     Vec3 TryMove(Vec3 position, Vec3 delta, float radius, int bodyActor) const;
     bool BodyBlocks(Vec3 from, Vec3 to, float radius, int bodyActor) const;
-    float NearestCoverHit(Vec3 origin, Vec3 direction, float limit) const;
+    float NearestCoverHit(Vec3 origin, Vec3 direction, float limit,int* collider=nullptr) const;
     void TickSmall(float dt);
     void TickProjectiles(float dt);
     void DamageBot(int index, float damage, Team attacker, bool isPlayer);

@@ -27,9 +27,17 @@ public:
             if (p.life <= 0.0f) continue;
             p.life -= dt;
             p.pos = Vector3Add(p.pos, Vector3Scale(p.vel, dt));
-            const float drag = p.kind == Kind::Spark ? 0.12f : 0.95f;
+            const bool solid = p.kind == Kind::Debris;
+            const float drag = solid ? 0.42f : p.kind == Kind::Spark ? 0.12f : 0.95f;
             p.vel = Vector3Scale(p.vel, std::max(0.0f,1.0f-dt*drag));
-            p.vel.y += dt*(p.kind == Kind::Spark ? -7.0f : p.kind == Kind::Smoke ? 0.6f : 0.0f);
+            p.vel.y += dt*(solid ? -11.2f : p.kind == Kind::Spark ? -7.0f :
+                           p.kind == Kind::Smoke ? 0.6f : 0.0f);
+            if (solid && p.pos.y < p.floor+p.size*.55f) {
+                p.pos.y=p.floor+p.size*.55f;
+                p.vel.y = p.vel.y < -1.5f ? -p.vel.y*.33f : 0.0f;
+                p.vel.x *= .55f;
+                p.vel.z *= .55f;
+            }
             if (p.kind == Kind::Spark && p.pos.y < -0.02f) p.life = 0.0f;
         }
         for (auto& d : decals_) if (d.life > 0) d.life -= dt;
@@ -59,6 +67,41 @@ public:
             Vector3 vel = Vector3Scale(UpwardSpread(),Range(2.4f,8.0f));
             Spawn(position,vel,{255,176,77,245},Range(0.026f,0.043f),0.0f,Range(0.32f,0.79f),Kind::Spark);
         }
+    }
+
+    void CoverCollapse(Vector3 position,Color material,int seed,float groundY=0.0f) {
+        if (!std::isfinite(position.x)||!std::isfinite(position.y)||
+            !std::isfinite(position.z)||!std::isfinite(groundY)) return;
+        // A cover break's visual pattern is keyed by its serial, not other effects.
+        const std::uint32_t previousRandom=random_;
+        random_=(0xC61405E3u^(static_cast<std::uint32_t>(seed)*0x9E3779B9u))|1u;
+        const float reach=std::clamp(position.y-groundY,.4f,1.4f);
+        const int shards=10+8*preset_;
+        for(int i=0;i<shards;++i) {
+            const float phase=Range(0.0f,6.2831853f);
+            const float x=std::cos(phase), z=std::sin(phase);
+            const float radius=Range(0.03f,0.82f);
+            const float startY=groundY+Range(.17f,reach+.30f);
+            const Vector3 at{position.x+radius*x,startY,position.z+radius*z};
+            const float speed=Range(1.0f,5.25f), up=Range(1.55f,4.35f);
+            const Color tint=ScaleRgb(material,Range(.61f,1.08f));
+            Spawn(at,{x*speed,up,z*speed},tint,Range(.065f,.22f),0.0f,
+                  Range(.75f,1.65f),Kind::Debris,groundY,phase);
+        }
+        const Color dust{
+            static_cast<unsigned char>((unsigned(material.r)+225)/2),
+            static_cast<unsigned char>((unsigned(material.g)+205)/2),
+            static_cast<unsigned char>((unsigned(material.b)+171)/2),174
+        };
+        for(int i=0;i<5+4*preset_;++i) {
+            const float phase=Range(0.0f,6.2831853f);
+            const float x=std::cos(phase),z=std::sin(phase);
+            const float radius=Range(.15f,.95f),speed=Range(.5f,1.55f);
+            Spawn({position.x+x*radius,groundY+Range(.10f,.36f),position.z+z*radius},
+                  {x*speed,Range(.05f,.29f),z*speed},dust,Range(.28f,.61f),Range(.65f,1.35f),
+                  Range(.55f,1.45f),Kind::Smoke);
+        }
+        random_=previousRandom;
     }
 
     // Call at a distance- or time-gated rate for each moving vehicle.
@@ -172,6 +215,10 @@ public:
             const auto& p = *order[i].p;
             const float rest = std::clamp(p.life/p.total,0.0f,1.0f);
             const float radius = p.size+p.growth*(p.total-p.life);
+            if (p.kind==Kind::Debris) {
+                DrawShard(p);
+                continue;
+            }
             if (p.kind==Kind::Spark) {
                 Ribbon(Vector3Subtract(p.pos,Vector3Scale(p.vel,0.023f)),p.pos,
                        camera.position,radius,Fade(p.color,rest));
@@ -198,8 +245,14 @@ public:
     }
 
 private:
-    enum class Kind : unsigned char { Glow, Smoke, Spark };
-    struct Particle { Vector3 pos{},vel{}; Color color{}; float size{},growth{},life{},total{}; Kind kind{}; };
+    enum class Kind : unsigned char { Glow, Smoke, Spark, Debris };
+    struct Particle {
+        Vector3 pos{},vel{};
+        Color color{};
+        float size{},growth{},life{},total{};
+        Kind kind{};
+        float floor{},rotation{};
+    };
     struct Decal { Vector3 pos{},normal{}; float size{},life{}; Color color{}; };
     struct Trace { Vector3 from{},to{}; float life{}; Color color{}; };
     int preset_ = 1;
@@ -224,9 +277,37 @@ private:
         Vector3 jitter{Range(-0.58f,0.58f),Range(-0.58f,0.58f),Range(-0.58f,0.58f)};
         return Vector3Normalize(Vector3Add(normal,jitter));
     }
-    void Spawn(Vector3 pos,Vector3 vel,Color tint,float size,float growth,float life,Kind kind) {
+    void Spawn(Vector3 pos,Vector3 vel,Color tint,float size,float growth,float life,Kind kind,
+               float floor=0.0f,float rotation=0.0f) {
         constexpr std::array<std::size_t,4> caps{110,240,440,640};
-        particles_[next_++%caps[preset_]]={pos,vel,tint,size,growth,life,life,kind};
+        particles_[next_++%caps[preset_]]={pos,vel,tint,size,growth,life,life,kind,floor,rotation};
+    }
+    static Color ScaleRgb(Color color, float factor) {
+        const auto scale=[factor](unsigned char value) {
+            return static_cast<unsigned char>(std::clamp(value*factor,0.0f,255.0f));
+        };
+        return {scale(color.r),scale(color.g),scale(color.b),color.a};
+    }
+    static void DrawShard(const Particle& p) {
+        const float age=p.total-p.life;
+        const float rotation=p.rotation+age*(4.1f+.32f*p.rotation);
+        const float s=std::sin(rotation),c=std::cos(rotation);
+        const float tip=std::cos(rotation*.83f);
+        const Vector3 x{c,0,s},z{-s,0,c},y{0,1.0f,0};
+        const auto tipAt=[&](float a,float b,float q) {
+            const Vector3 local=Vector3Add(Vector3Scale(x,a),Vector3Add(Vector3Scale(y,b),Vector3Scale(z,q)));
+            return Vector3Add(p.pos,Vector3Scale(local,p.size));
+        };
+        const Vector3 a=tipAt(-.83f,-.37f,-.40f),b=tipAt(.77f,-.44f,-.14f),
+                      c0=tipAt(.22f,.33f,1.05f),d=tipAt(-.27f,.96f*tip,.03f);
+        const Color core=Fade(p.color,std::min(p.life*4.0f,1.0f));
+        const auto face=[](Vector3 p0,Vector3 p1,Vector3 p2,Color color) {
+            Vertex(p0,color);Vertex(p1,color);Vertex(p2,color);
+        };
+        face(a,b,c0,ScaleRgb(core,.66f));
+        face(a,b,d,ScaleRgb(core,.86f));
+        face(b,c0,d,core);
+        face(c0,a,d,ScaleRgb(core,.74f));
     }
     static Color Fade(Color color,float amount) {
         color.a=static_cast<unsigned char>(float(color.a)*std::clamp(amount,0.0f,1.0f));

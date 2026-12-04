@@ -4,12 +4,28 @@
 #include <array>
 namespace flui {
 struct Career {
-    int rounds=0, wins=0, kills=0, deaths=0;
+    int rounds=0,wins=0,kills=0,deaths=0;
+    int xp=0,bestRange=0,bestChain=0,courseRuns=0;
+    int Rank() const {return 1+xp/250;}
+    int RankProgress()const{return xp%250;}
+    int CompleteMatch(bool won,int frag,int down) {
+        ++rounds;wins+=int(won);kills+=std::max(0,frag);deaths+=std::max(0,down);
+        const int gained=40+(won?70:0)+std::clamp(frag,0,200)*12;
+        xp=std::min(10000000,xp+gained);return gained;
+    }
 };
 inline Career ReadCareer(std::istream& f) {
     Career c;
     if(!(f>>c.rounds>>c.wins>>c.kills>>c.deaths)) return {};
     if(c.rounds<0||c.wins<0||c.wins>c.rounds||c.kills<0||c.deaths<0) return {};
+    int xp=0,r=0,h=0,n=0;
+    if(f>>xp>>r>>h>>n){
+        c.xp=std::clamp(xp,0,10000000);c.bestRange=std::clamp(r,0,1000000);
+        c.bestChain=std::clamp(h,0,100000);c.courseRuns=std::clamp(n,0,100000);
+    }else{
+        const long long reconstructed=40LL*c.rounds+70LL*c.wins+12LL*c.kills;
+        c.xp=static_cast<int>(std::min(10000000LL,reconstructed));
+    }
     return c;
 }
 inline Career LoadCareer() {
@@ -24,7 +40,7 @@ inline void SaveCareer(const Career& c) {
     root=root.parent_path();
     std::error_code ec;
     std::filesystem::create_directories(root,ec);
-    if(!ec)std::ofstream(root/"career.cfg")<<c.rounds<<' '<<c.wins<<' '<<c.kills<<' '<<c.deaths<<'\n';
+    if(!ec)std::ofstream(root/"career.cfg")<<c.rounds<<' '<<c.wins<<' '<<c.kills<<' '<<c.deaths<<' '<<c.xp<<' '<<c.bestRange<<' '<<c.bestChain<<' '<<c.courseRuns<<'\n';
 }
 using KitBank=std::array<fieldlite::WeaponOptions,fieldlite::kGameWeaponCount>;
 inline KitBank ReadKits(std::istream& f) {

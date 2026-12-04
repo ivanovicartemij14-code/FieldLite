@@ -47,11 +47,20 @@ constexpr WeaponSpec kWeapons[] = {
     {"M1911", 8, 32, 41.0000f, 0.2880f, 1.5700f, 70.0000f, 0.0210f, 1, 0, 0, false},
     {"Beretta M9", 16, 64, 29.0000f, 0.2280f, 1.4300f, 74.0000f, 0.0200f, 1, 0, 0, false},
     {"Desert Eagle", 7, 28, 58.0000f, 0.4550f, 1.8900f, 89.0000f, 0.0360f, 1, 0, 0, false},
-
+#define FIELDLITE_ITEM(name, art, role, mag, spare, power, delay, reload, range, spread, pellets, projectile, splash, automatic) \
+    {name,mag,spare,power,delay,reload,range,spread,pellets,projectile,splash,automatic},
+#include "ExpansionArsenal.inc"
+#undef FIELDLITE_ITEM
 };
 
 constexpr int kWeaponCount = static_cast<int>(sizeof(kWeapons) / sizeof(kWeapons[0]));
 static_assert(kWeaponCount==kGameWeaponCount);
+constexpr WeaponClass kExpansionClasses[]={
+#define FIELDLITE_ITEM(name, art, role, ...) WeaponClass::role,
+#include "ExpansionArsenal.inc"
+#undef FIELDLITE_ITEM
+};
+static_assert(sizeof(kExpansionClasses)/sizeof(kExpansionClasses[0])==kWeaponCount-37);
 constexpr float kTwoPi = 6.2831853071795864769f;
 
 float Dot(Vec3 a, Vec3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
@@ -96,6 +105,7 @@ WeaponClass ClassOf(WeaponId id) {
     const int i=static_cast<int>(id);
     if(i<0||i>=kWeaponCount) return WeaponClass::Assault;
     if(i<7) return old[i];
+    if(i>=37) return kExpansionClasses[i-37];
     return i<15?WeaponClass::Assault:i<21?WeaponClass::Submachine:i<25?WeaponClass::Support:
            i<30?WeaponClass::Precision:i<33?WeaponClass::Shotgun:WeaponClass::Sidearm;
 }

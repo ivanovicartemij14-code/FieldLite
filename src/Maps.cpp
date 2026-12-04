@@ -165,6 +165,99 @@ struct Grid {
     }
 };
 
+float SmoothUnit(float t) {
+    t=std::clamp(t,0.0f,1.0f);
+    return t*t*(3.0f-2.0f*t);
+}
+
+float Shoulder(float x,float z,float cx,float cz,float rx,float rz) {
+    const float nx=(x-cx)/rx,nz=(z-cz)/rz;
+    const float k=1.0f-nx*nx-nz*nz;
+    return k>0.0f?k*k:0.0f;
+}
+
+float PairShoulder(float x,float z,float cx,float cz,float rx,float rz) {
+    return Shoulder(x,z,cx,cz,rx,rz)+Shoulder(x,z,-cx,-cz,rx,rz);
+}
+
+float Quay(float x,float z,float cx,float cz,float baseX,float baseZ,float ramp) {
+    const float ax=std::max(0.0f,std::fabs(x-cx)-baseX);
+    const float az=std::max(0.0f,std::fabs(z-cz)-baseZ);
+    return SmoothUnit(1.0f-ax/ramp)*SmoothUnit(1.0f-az/ramp);
+}
+
+float PairQuay(float x,float z,float cx,float cz,float baseX,float baseZ,float ramp) {
+    return Quay(x,z,cx,cz,baseX,baseZ,ramp)+Quay(x,z,-cx,-cz,baseX,baseZ,ramp);
+}
+
+float BaseGround(const MapPreset& map,float x,float z) {
+    const float ax=std::fabs(x),az=std::fabs(z);
+    const float edge=SmoothUnit((map.halfSize-std::max(ax,az))/13.0f);
+    if (edge<=0.0f) return 0.0f;
+    switch (map.terrain) {
+        case TerrainStyle::GraniteRidge: {
+            const float road=SmoothUnit((ax-6.0f)/16.0f)*SmoothUnit((az-6.0f)/14.0f);
+            return edge*road*(4.45f*PairShoulder(x,z,-47,43,35,31) +
+                              2.80f*PairShoulder(x,z,-57,-22,27,25) +
+                              1.60f*PairShoulder(x,z,-32,-39,25,20));
+        }
+        case TerrainStyle::TidalQuays: {
+            const float causeway=SmoothUnit((ax-7.5f)/12.0f)*SmoothUnit((az-7.5f)/12.0f);
+            return edge*causeway*(1.65f*PairQuay(x,z,-56,46,9,10,14) +
+                                  1.10f*PairQuay(x,z,-53,-44,8,7,12) +
+                                  .60f*PairShoulder(x,z,-37,19,24,17));
+        }
+        case TerrainStyle::IronEmbankments: {
+            // Reserve a flat central track corridor for wheels and long rails.
+            const float yard=SmoothUnit((ax-18.0f)/13.0f);
+            return edge*yard*(2.40f*PairShoulder(x,z,-52,45,34,32) +
+                              1.60f*PairShoulder(x,z,-54,-27,29,25));
+        }
+        case TerrainStyle::Flat: return 0.0f;
+    }
+    return 0.0f;
+}
+
+void AlignToTerrain(MapPreset& map) {
+    auto& pads=map.terrainPadHeights;
+    pads.reserve(map.obstacles.size());
+    for (const auto& cover : map.obstacles) {
+        const float x=cover.center.x,z=cover.center.z;
+        float average=BaseGround(map,x,z)*2.0f;
+        for (float dx : {-cover.size.x*.37f,cover.size.x*.37f})
+            for (float dz : {-cover.size.z*.37f,cover.size.z*.37f})
+                average+=BaseGround(map,x+dx,z+dz);
+        pads.push_back(average/6.0f);
+    }
+    // Close buildings share a graded terrace. Limit level differences across
+    // short passages while retaining separate elevations across wide lanes.
+    std::vector<float> next=pads;
+    const auto between=[](const Obstacle& a,const Obstacle& b) {
+        const float dx=std::max(0.f,std::fabs(a.center.x-b.center.x)-(a.size.x+b.size.x)*.5f);
+        const float dz=std::max(0.f,std::fabs(a.center.z-b.center.z)-(a.size.z+b.size.z)*.5f);
+        return std::hypot(dx,dz);
+    };
+    for (size_t pass=0; pass<6; ++pass) {
+        for (size_t i=0; i<pads.size(); ++i) {
+            next[i]=pads[i];
+            for (size_t j=0; j<pads.size(); ++j) {
+                if (i==j) continue;
+                const float gap=between(map.obstacles[i],map.obstacles[j]);
+                if (gap<12.f) next[i]=std::min(next[i],pads[j]+gap*.145f);
+            }
+        }
+        pads.swap(next);
+    }
+    for (size_t i=0;i<map.obstacles.size();++i)
+        map.obstacles[i].center.y=pads[i]+map.obstacles[i].size.y*.5f;
+    for (auto& point : map.controlPoints)
+        point.position.y=MapGroundHeight(map,point.position.x,point.position.z);
+    for (auto& landmark : map.landmarks)
+        landmark.position.y=MapGroundHeight(map,landmark.position.x,landmark.position.z);
+    map.blueSpawn.y=MapGroundHeight(map,map.blueSpawn.x,map.blueSpawn.z);
+    map.redSpawn.y=MapGroundHeight(map,map.redSpawn.x,map.redSpawn.z);
+}
+
 void ExtendOppositeSectors(MapPreset& map, const std::vector<Obstacle>& northWest) {
     for (const auto& box : northWest) {
         map.obstacles.push_back(box);
@@ -175,9 +268,14 @@ void ExtendOppositeSectors(MapPreset& map, const std::vector<Obstacle>& northWes
 MapPreset GraniteDivide() {
     MapPreset map;
     map.name = "Granite Divide";
-    map.halfSize = 76.0f;
-    map.blueSpawn = {0, 0, -63};
-    map.redSpawn = {0, 0, 63};
+    map.halfSize = 88.0f;
+    map.terrain = TerrainStyle::GraniteRidge;
+    map.landmarks = {
+        {LandmarkKind::RidgeOutpost,{-60,0,31},{7,8,6},25},
+        {LandmarkKind::QuarryMarker,{60,0,-31},{7,8,6},205}
+    };
+    map.blueSpawn = {0, 0, -76};
+    map.redSpawn = {0, 0, 76};
     map.obstacles = {
         {{-19, 2, -28}, {10, 4, 5}}, {{19, 2, -28}, {10, 4, 5}},
         {{-19, 2, 28}, {10, 4, 5}}, {{19, 2, 28}, {10, 4, 5}},
@@ -193,7 +291,12 @@ MapPreset GraniteDivide() {
         {{-42,1.3f, 52},{7,2.6f,11}}, {{-58,1.2f, 55},{12,2.4f,5}},
         {{-55,1.0f, -3},{5,2,11}}, {{-36,2.0f, 7},{8,4,7}},
         {{-23,1.2f, 49},{7,2.4f,7}}, {{14,1.8f, 55},{9,3.6f,8}},
-        {{-37,1.0f,-43},{8,2,5}}
+        {{-37,1.0f,-43},{8,2,5}}, {{-22,1.2f,60},{8,2.4f,5}},
+        {{-55,1.1f,16},{6.5f,2.2f,4}},
+        // Rock-shelf approach: gaps reconnect the old quarry at two points.
+        {{-73,1.2f,22},{5,2.4f,11}}, {{-79,1.1f,44},{5,2.2f,11}},
+        {{-70,1.7f,64},{10,3.4f,6}}, {{-38,1.1f,72},{10,2.2f,5}},
+        {{-17,1.0f,77},{7,2,4}}
     });
     map.controlPoints = {
         {"South Station", {0, 0, -51}, 10, 0},
@@ -201,8 +304,8 @@ MapPreset GraniteDivide() {
         {"Memorial Court", {0, 0, 0}, 9, -1},
         {"East Terrace", {43, 0, 5}, 10, -1},
         {"North Station", {0, 0, 51}, 10, 1},
-        {"West Quarry", {-51,0,42}, 10,-1},
-        {"East Service Yard", {51,0,-42}, 10,-1}
+        {"West Quarry", {-72,0,49}, 10,-1},
+        {"East Service Yard", {72,0,-49}, 10,-1}
     };
     return map;
 }
@@ -210,10 +313,15 @@ MapPreset GraniteDivide() {
 MapPreset TidalCauseway() {
     MapPreset map;
     map.name = "Tidal Causeway";
-    map.halfSize = 87.0f;
-    map.blueSpawn = {-63, 0, -63};
-    map.redSpawn = {63, 0, 63};
+    map.halfSize = 100.0f;
+    map.blueSpawn = {-72, 0, -77};
+    map.redSpawn = {72, 0, 77};
     map.hasWater = true;
+    map.terrain = TerrainStyle::TidalQuays;
+    map.landmarks = {
+        {LandmarkKind::HarborSignal,{-69,0,60},{5,9,5},10},
+        {LandmarkKind::DryDockHoist,{69,0,-60},{10,8,5},190}
+    };
     // Broad piers and offset bulkheads create long lines of cover in a
     // diagonal layout, rather than the paired town blocks of Granite Divide.
     map.obstacles = {
@@ -231,7 +339,12 @@ MapPreset TidalCauseway() {
         {{-52,1.5f,56},{4,3,14}}, {{-66,1.4f,59},{11,2.8f,4}},
         {{-70,1.2f, 4},{13,2.4f,4}}, {{-54,1.3f,12},{4,2.6f,11}},
         {{-40,1.5f,-51},{13,3,4}}, {{-70,1.2f,-41},{4,2.4f,10}},
-        {{-32,1.8f,-66},{11,3.6f,7}}
+        {{-32,1.8f,-66},{11,3.6f,7}}, {{-62,1.0f,20},{7,2,4}},
+        {{-37,1.2f,51},{8,2.4f,4}},
+        // Quay extensions remain inland of the eight-unit navigable coast.
+        {{-84,1.3f,26},{6,2.6f,12}}, {{-87,1.0f,48},{5,2,8}},
+        {{-66,1.4f,74},{8,2.8f,5}}, {{-47,1.3f,-83},{12,2.6f,5}},
+        {{-82,1.0f,-52},{5,2,10}}
     });
     map.controlPoints = {
         {"Blue Landing", {-59,0,-51}, 11, 0},
@@ -239,8 +352,8 @@ MapPreset TidalCauseway() {
         {"Signal Island", {0,0,0}, 10, -1},
         {"Eastern Jetty", {43,0,-15}, 10, -1},
         {"Red Landing", {59,0,51}, 11, 1},
-        {"West Dry Dock", {-58,0,46}, 10, -1},
-        {"East Container Berth", {58,0,-46}, 10, -1}
+        {"West Dry Dock", {-83,0,61}, 10, -1},
+        {"East Container Berth", {83,0,-61}, 10, -1}
     };
     return map;
 }
@@ -248,10 +361,15 @@ MapPreset TidalCauseway() {
 MapPreset IronJunction() {
     MapPreset map;
     map.name = "Iron Junction";
-    map.halfSize = 82.0f;
-    map.blueSpawn = {0, 0, -68};
-    map.redSpawn = {0, 0, 68};
+    map.halfSize = 95.0f;
+    map.blueSpawn = {0, 0, -80};
+    map.redSpawn = {0, 0, 80};
     map.railYard = true;
+    map.terrain = TerrainStyle::IronEmbankments;
+    map.landmarks = {
+        {LandmarkKind::RailGantry,{-73,0,60},{17,9,4},90},
+        {LandmarkKind::FreightTower,{72,0,-59},{5,11,5},-90}
+    };
     // Open tracks in the center; offset freight cars define two side lanes.
     map.obstacles = {
         {{-8, 1.5f, -23}, {4, 3, 14}}, {{8, 1.5f, 23}, {4, 3, 14}},
@@ -269,7 +387,12 @@ MapPreset IronJunction() {
         {{-55,2.0f,31},{12,4,7}}, {{-64,1.0f,46},{4,2,13}},
         {{-51,2.0f,57},{9,4,10}}, {{-42,1.0f,43},{5,2,7}},
         {{-58,1.0f,-9},{4,2,12}}, {{-43,2.0f,-25},{8,4,11}},
-        {{-22,1.2f,49},{7,2.4f,6}}, {{20,1.5f,60},{8,3,6}}
+        {{-22,1.2f,49},{7,2.4f,6}}, {{20,1.5f,60},{8,3,6}},
+        {{-59,1.2f,17},{8,2.4f,4}}, {{-66,1.1f,65},{6,2.2f,7}},
+        // Staggered storage sidings connect the freight terminal to back lanes.
+        {{-78,1.4f,39},{5,2.8f,14}}, {{-85,1.2f,59},{5,2.4f,10}},
+        {{-71,1.5f,75},{10,3,5}}, {{-38,1.4f,76},{11,2.8f,5}},
+        {{8,1.5f,76},{4,3,10}}
     });
     map.controlPoints = {
         {"South Depot", {0,0,-55}, 10, 0},
@@ -277,18 +400,45 @@ MapPreset IronJunction() {
         {"Switchyard", {0,0,0}, 9, -1},
         {"East Platform", {41,0,0}, 10, -1},
         {"North Depot", {0,0,55}, 10, 1},
-        {"West Freight Terminal", {-52,0,45}, 10, -1},
-        {"East Sorting Yard", {52,0,-45}, 10, -1}
+        {"West Freight Terminal", {-82,0,72}, 10, -1},
+        {"East Sorting Yard", {82,0,-72}, 10, -1}
     };
     return map;
 }
 
 } // namespace
 
+float MapGroundHeight(const MapPreset& map,float x,float z) {
+    if (!std::isfinite(x) || !std::isfinite(z) || map.terrain==TerrainStyle::Flat) return 0.0f;
+    const float height=BaseGround(map,x,z);
+    if (std::max(std::fabs(x),std::fabs(z))>=map.halfSize) return height;
+    float sum=0.0f,weights=0.0f,blend=0.0f;
+    for (size_t i=0;i<map.obstacles.size();++i) {
+        const auto& cover=map.obstacles[i];
+        const float dx=std::max(0.0f,std::fabs(x-cover.center.x)-cover.size.x*.5f);
+        const float dz=std::max(0.0f,std::fabs(z-cover.center.z)-cover.size.z*.5f);
+        constexpr float apron=7.6f;
+        const float d2=dx*dx+dz*dz;
+        if (d2>=apron*apron) continue;
+        const float pad=i<map.terrainPadHeights.size()? map.terrainPadHeights[i]
+            : BaseGround(map,cover.center.x,cover.center.z);
+        if (d2==0.0f) return pad;
+        const float a=SmoothUnit(1.0f-std::sqrt(d2)/apron);
+        // Fade to the current pad over an actual ramp. In overlap strips,
+        // favor the closer pad smoothly instead of abruptly selecting one.
+        const float w=a*a/std::max(.0001f,d2);
+        sum+=w*pad;
+        weights+=w;
+        blend=std::max(blend,a);
+    }
+    const float boundary=SmoothUnit((map.halfSize-std::max(std::fabs(x),std::fabs(z)))/3.2f);
+    return weights>0.0f ? height+(sum/weights-height)*blend*boundary : height;
+}
+
 MapPreset MakeMapPreset(int index) {
-    if (index == 1) return TidalCauseway();
-    if (index == 2) return IronJunction();
-    return GraniteDivide();
+    MapPreset map=index==1?TidalCauseway():index==2?IronJunction():GraniteDivide();
+    AlignToTerrain(map);
+    return map;
 }
 
 std::vector<std::string> MapNames() {

@@ -9,9 +9,9 @@
 #include <cstdint>
 
 namespace flui {
-inline constexpr Color Ink{237,240,240,255}, Muted{166,179,187,255}, Steel{154,190,204,255};
-inline constexpr Color Blue{138,184,207,255}, Red{217,143,130,255}, Sand{202,186,146,255};
-inline constexpr Color Base{13,19,25,255}, Panel{23,32,41,245}, Edge{61,76,87,255};
+inline constexpr Color Ink{242,243,235,255}, Muted{185,196,185,255}, Steel{204,225,129,255};
+inline constexpr Color Blue{145,204,232,255}, Red{245,155,134,255}, Sand{222,200,147,255};
+inline constexpr Color Base{15,20,19,255}, Panel{27,35,32,247}, Edge{70,84,76,255};
 inline Font regular{}, bold{};
 inline float scale=1, margin=0, opacity=1,sweep=0,frameDt=0;
 inline bool motion=false;
@@ -68,6 +68,15 @@ inline void Center(const char* s,int x,int y,int px,Color c=Ink,bool strong=fals
     Text(s,x-Width(s,px,strong)/2,y,px,c,strong);
 }
 inline void Rect(Rectangle r,Color c) { DrawRectangleRec(r,Tint(c)); }
+inline void Round(Rectangle r,Color c,float radius=.18f) { DrawRectangleRounded(r,radius,6,Tint(c)); }
+inline Color Blend(Color base,Color next,float q) {
+    q=std::clamp(q,0.f,1.f);
+    const auto channel=[q](unsigned char a,unsigned char b){return static_cast<unsigned char>(a+(float(b)-a)*q);};
+    return {channel(base.r,next.r),channel(base.g,next.g),channel(base.b,next.b),channel(base.a,next.a)};
+}
+inline float EaseToward(float current,float target,float speed=14.f) {
+    return target+(current-target)*std::exp(-std::clamp(GetFrameTime(),0.f,.1f)*speed);
+}
 inline void Rule(float x,float y,float w,Color color=Edge) { Rect({x,y,w,1},color); }
 inline void SetupCanvas(int w,int h) { scale=std::min(w/1280.f,h/720.f); margin=(w-1280*scale)*.5f; }
 inline float Top() { return (GetScreenHeight()-720*scale)*.5f; }
@@ -75,16 +84,20 @@ inline void Begin(float fade=1) { opacity=fade; rlPushMatrix(); rlTranslatef(mar
 inline void End() { rlPopMatrix();opacity=1; }
 inline Vector2 Mouse() { const auto p=GetMousePosition();return {(p.x-margin)/scale,(p.y-Top())/scale-sweep}; }
 inline Rectangle Physical(Rectangle r) { return {margin+r.x*scale,Top()+(r.y+sweep)*scale,r.width*scale,r.height*scale}; }
-inline void PanelBox(Rectangle r) { Rect(r,Panel); Rule(r.x,r.y,r.width); }
+inline void PanelBox(Rectangle r) {
+    Round(r,Edge,.09f);
+    if(r.width>2&&r.height>2) Round({r.x+1,r.y+1,r.width-2,r.height-2},Panel,.09f);
+}
 inline bool Button(Rectangle r,const char* s,bool active=false,int size=18,bool left=false) {
     const bool hot=CheckCollisionPointRec(Mouse(),r);
-    const float h=Smooth(Control(r,1),hot?1.f:0.f), on=Smooth(Control(r,2),active?1.f:0.f);
-    const Color fill=Mix(Mix({28,38,47,247},{42,54,65,255},h),Mix({45,68,81,255},{60,89,102,255},h),on);
-    Rect(r,fill);
-    if(on>.015f) Rect({r.x,r.y,3,r.height*on},Fade(Steel,on));
-    if(h>.025f) Rule(r.x+4,r.y+r.height-1,(r.width-8)*h,Fade(Steel,.36f*h));
-    const int x=left?int(r.x+18+(motion?h*3.f:0.f)):int(r.x+(r.width-Width(s,size,active))*.5f);
-    Text(s,x,int(r.y+(r.height-size)*.5f-2),size,active||hot?Ink:Muted,active);
+    const float enter=Smooth(Control(r,1),hot?1.f:0.f);
+    const Color fill=active?Blend({57,68,43,255},{76,90,54,255},enter):
+                            Blend({34,42,38,250},{54,64,56,255},enter);
+    Round(r,active?Blend(Edge,Steel,.55f):Blend(Edge,{137,152,138,255},enter*.68f));
+    if(r.width>2&&r.height>2) Round({r.x+1,r.y+1,r.width-2,r.height-2},fill);
+    if(active) Round({r.x+7,r.y+8,3,r.height-16},Steel,.8f);
+    const int x=left?int(r.x+18+(motion?enter*3.f:0.f)):int(r.x+(r.width-Width(s,size,active))*.5f);
+    Text(s,x,int(r.y+(r.height-size)*.5f-2),size,active?Ink:Blend(Muted,Ink,enter),active);
     return hot&&IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
 }
 inline bool Toggle(Rectangle r,const char* s,bool& value) {
@@ -127,5 +140,6 @@ inline void Header(const char* category,const char* title,const char* descriptio
     Text(title,64,69,46);
     Text(description,66,134,17,Muted);
     Rule(64,171,1152);
+    Rect({64,171,60,2},Steel);
 }
 }

@@ -21,8 +21,18 @@ MatchState::MatchState(std::vector<CapturePointState> flags, MatchSettings setti
     settings_.captureSeconds = std::max(0.25f, settings_.captureSeconds);
     settings_.bleedInterval = std::max(0.25f, settings_.bleedInterval);
     settings_.scoreLimit = std::max(1, settings_.scoreLimit);
+    settings_.sectorSeconds = std::max(1.f, settings_.sectorSeconds);
     blueTickets_ = settings_.startingTickets;
     redTickets_ = settings_.startingTickets;
+    for(size_t i=0;i<points_.size();++i)
+        if(points_[i].owner<0)sectorOrder_.push_back(i);
+    if(sectorOrder_.empty())for(size_t i=0;i<points_.size();++i)sectorOrder_.push_back(i);
+    if(sectorOrder_.size()>1) {
+        const auto center=std::min_element(sectorOrder_.begin(),sectorOrder_.end(),[&](size_t a,size_t b){
+            return Length(points_[a].position)<Length(points_[b].position);
+        });
+        std::rotate(sectorOrder_.begin(),center,sectorOrder_.end());
+    }
     for (auto& point : points_) {
         point.radius = std::max(1.0f, point.radius);
         point.owner = std::clamp(point.owner, -1, 1);
@@ -36,20 +46,27 @@ MatchOutcome MatchState::Outcome() const {
         if (point.owner == 0) ++result.bluePoints;
         else if (point.owner == 1) ++result.redPoints;
     }
+    result.blueZone=BlueZone();result.redZone=RedZone();
     return result;
 }
 
 void MatchState::FinishOnTime() {
     if (Winner() != -1) return;
     const bool skirmish = settings_.mode == MatchMode::Skirmish;
-    const int blue = skirmish ? blueFrags_ : blueTickets_;
-    const int red = skirmish ? redFrags_ : redTickets_;
+    const bool hardpoint=settings_.mode==MatchMode::Hardpoint;
+    const int blue = hardpoint?BlueZone():skirmish ? blueFrags_ : blueTickets_;
+    const int red = hardpoint?RedZone():skirmish ? redFrags_ : redTickets_;
     timedWinner_ = blue == red ? 2 : (blue > red ? 0 : 1);
     endReason_ = MatchEndReason::TimeLimit;
 }
 
 int MatchState::Winner() const {
     if (timedWinner_ >= 0) return timedWinner_;
+    if(settings_.mode==MatchMode::Hardpoint) {
+        if(BlueZone()>=settings_.scoreLimit)return 0;
+        if(RedZone()>=settings_.scoreLimit)return 1;
+        return -1;
+    }
     if (settings_.mode == MatchMode::Skirmish) {
         if (blueFrags_ >= settings_.scoreLimit) return 0;
         if (redFrags_ >= settings_.scoreLimit) return 1;
@@ -73,9 +90,39 @@ void MatchState::RecordDeath(Team victim) {
         ? MatchEndReason::ScoreLimit : MatchEndReason::CasualtyDrain;
 }
 
+int MatchState::ActiveHardpoint() const {
+    return settings_.mode==MatchMode::Hardpoint&&!sectorOrder_.empty()
+        ?static_cast<int>(sectorOrder_[sectorIndex_%sectorOrder_.size()]):-1;
+}
+
 void MatchState::Tick(float dt, Vec3 playerPosition, bool playerAlive, const std::vector<BotState>& bots) {
     if (!std::isfinite(dt) || dt <= 0.0f || Winner() != -1) return;
     const float frame = std::min(dt, 60.0f);
+    if(settings_.mode==MatchMode::Skirmish)return;
+    if(settings_.mode==MatchMode::Hardpoint) {
+        if(sectorOrder_.empty())return;
+        float pending=frame;
+        while(pending>.00001f && Winner()<0) {
+            const int active=ActiveHardpoint();
+            auto& flag=points_[active];
+            const float slice=std::min(pending,settings_.sectorSeconds-sectorClock_);
+            int blue=playerAlive&&InsideXZ(playerPosition,flag.position,flag.radius)?1:0,red=0;
+            for(const auto& bot:bots) if(bot.health>0&&InsideXZ(bot.position,flag.position,flag.radius)) {
+                if(bot.team==Team::Blue)++blue;else ++red;
+            }
+            flag.bluePresence=blue;flag.redPresence=red;
+            flag.contested=blue>0&&red>0;
+            if(blue>0&&red==0)zoneScore_[0]+=slice;
+            if(red>0&&blue==0)zoneScore_[1]+=slice;
+            sectorClock_+=slice;pending-=slice;
+            if(Winner()>=0){endReason_=MatchEndReason::ScoreLimit;break;}
+            if(sectorClock_+.00001f>=settings_.sectorSeconds) {
+                flag.bluePresence=0;flag.redPresence=0;flag.contested=false;
+                sectorClock_=0;++sectorIndex_;
+            }
+        }
+        return;
+    }
     int blueFlags = 0;
     int redFlags = 0;
     for (auto& flag : points_) {

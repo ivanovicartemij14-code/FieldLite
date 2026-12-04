@@ -58,14 +58,15 @@ Vec3 BotChest(const BotState& bot) { return Add(bot.position, {0.0f, 1.05f, 0.0f
 float RayBot(Vec3 origin, Vec3 direction, const BotState& bot) {
     const float x = bot.position.x;
     const float z = bot.position.z;
-    float hit = RaySphere(origin, direction, {x, 1.92f, z}, 0.37f);
+    const float ground=bot.position.y;
+    float hit = RaySphere(origin, direction, {x, ground+1.92f, z}, 0.37f);
     const Obstacle hitboxes[] = {
-        {{x, 1.1f, z}, {0.75f, 1.1f, 0.47f}},
-        {{x-0.23f, 0.35f, z}, {0.26f, 0.73f, 0.34f}},
-        {{x+0.23f, 0.35f, z}, {0.26f, 0.73f, 0.34f}},
-        {{x-0.5f, 1.07f, z}, {0.28f, 0.75f, 0.35f}},
-        {{x+0.5f, 1.07f, z}, {0.28f, 0.75f, 0.35f}},
-        {{x, 2.22f, z}, {0.77f, 0.16f, 0.6f}}
+        {{x, ground+1.1f, z}, {0.75f, 1.1f, 0.47f}},
+        {{x-0.23f, ground+0.35f, z}, {0.26f, 0.73f, 0.34f}},
+        {{x+0.23f, ground+0.35f, z}, {0.26f, 0.73f, 0.34f}},
+        {{x-0.5f, ground+1.07f, z}, {0.28f, 0.75f, 0.35f}},
+        {{x+0.5f, ground+1.07f, z}, {0.28f, 0.75f, 0.35f}},
+        {{x, ground+2.22f, z}, {0.77f, 0.16f, 0.6f}}
     };
     for (const auto& part : hitboxes) hit = std::min(hit, RayBox(origin, direction, part));
     return hit;
@@ -95,7 +96,7 @@ float YawAfterMouse(float yawRadians, float deltaX, float sensitivity) {
 }
 
 Simulation::Simulation(Scenario scenario)
-    : player_(scenario.player), bots_(std::move(scenario.bots)), obstacles_(std::move(scenario.obstacles)), mapHalfSize_(std::max(5.0f, scenario.mapHalfSize)) {
+    : player_(scenario.player), bots_(std::move(scenario.bots)), obstacles_(std::move(scenario.obstacles)), mapHalfSize_(std::max(5.0f, scenario.mapHalfSize)), floor_(std::move(scenario.floor)) {
     for (int i = 0; i < WeaponCount(); ++i) {
         const auto& spec = GetWeaponSpec(static_cast<WeaponId>(i));
         weaponAmmo_[static_cast<size_t>(i)] = {spec.magazine, spec.reserve};
@@ -108,7 +109,7 @@ Simulation::Simulation(Scenario scenario)
     for (auto& bot : bots_) bot.objectiveSlot=nextSlot[static_cast<size_t>(TeamIndex(bot.team))]++;
     if (diverseBots_) {
         for (size_t i=0;i<bots_.size();++i) {
-            bots_[i].weaponIndex=7+static_cast<int>((i*11)%30);
+            bots_[i].weaponIndex=7+static_cast<int>((i*11)%(kGameWeaponCount-7));
             bots_[i].ammo=GetWeaponSpec(static_cast<WeaponId>(bots_[i].weaponIndex)).magazine;
         }
     }
@@ -163,7 +164,7 @@ bool Simulation::Collides(float x, float z, float radius) const {
 bool Simulation::BodyBlocks(Vec3 from,Vec3 to,float radius,int actor) const {
     // Translation may always reduce overlap, which makes respawn/teleport overlap escapable.
     const bool player=actor==-1;
-    const bool verticallyClear=player_.position.y>=3.65f;
+    const bool verticallyClear=player_.position.y-GroundAt(player_.position.x,player_.position.z)>=3.65f;
     if (player && (!playerBodyEnabled_ || verticallyClear)) return false;
     const auto overlaps=[&](Vec3 target,float targetRadius) {
         const float reach=radius+targetRadius;
@@ -206,13 +207,53 @@ void Simulation::SetPlayerPosition(Vec3 location) {
 
 void Simulation::SetPlayerElevation(float metersAboveGround) {
     if (player_.health <= 0) return;
-    player_.position.y = 1.65f + std::clamp(metersAboveGround, -0.65f, 2.0f);
+    player_.position.y = GroundAt(player_.position.x,player_.position.z)+1.65f + std::clamp(metersAboveGround, -1.2f, 3.2f);
 }
 
-float Simulation::NearestCoverHit(Vec3 origin, Vec3 direction, float limit) const {
-    float hit = limit;
-    for (const auto& box : obstacles_) hit = std::min(hit, RayBox(origin, direction, box));
+void Simulation::NoteShot(Vec3 origin,int weapon,bool quiet,bool local) {
+    shotEvents_[shotEventId_++%shotEvents_.size()]={origin,weapon,quiet,local};
+}
+void Simulation::DamageStructure(size_t i,float amount) {
+    if(i>=obstacles_.size()||obstacles_[i].structure<=0||amount<=0) return;
+    if((obstacles_[i].structure-=amount)>0)return;
+    const auto at=obstacles_[i].center;
+    coverEvents_[coverEventId_%coverEvents_.size()]={at,coverEventId_+1};++coverEventId_;
+    obstacles_.erase(obstacles_.begin()+static_cast<std::ptrdiff_t>(i));
+    for(auto& bot:bots_)bot.navigationCooldown=0;
+}
+float Simulation::NearestCoverHit(Vec3 origin,Vec3 direction,float limit,int* collider) const {
+    float hit=limit;
+    if(collider)*collider=-1;
+    for(size_t i=0;i<obstacles_.size();++i) {
+        const float h=RayBox(origin,direction,obstacles_[i]);
+        if(h<hit){hit=h;if(collider)*collider=static_cast<int>(i);}
+    }
+    // Ground horizon can block both fire and bot sight. Sample at bounded
+    // distance intervals, then refine only when a crossing is found.
+    if(floor_) {
+        const int steps=std::clamp(static_cast<int>(std::ceil(hit/4.f)),1,52);
+        float lo=0;
+        for(int i=1;i<=steps;++i) {
+            float hi=hit*i/steps;
+            const auto v=Add(origin,Scale(direction,hi));
+            if(v.y<=GroundAt(v.x,v.z)-.04f) {
+                for(int k=0;k<6;++k) {
+                    const float mid=(lo+hi)*.5f;
+                    const auto m=Add(origin,Scale(direction,mid));
+                    if(m.y<=GroundAt(m.x,m.z)-.04f)hi=mid;else lo=mid;
+                }
+                if(collider)*collider=-1;
+                return hi;
+            }
+            lo=hi;
+        }
+    }
     return hit;
+}
+
+Vec3 Simulation::TraceWorld(Vec3 origin,Vec3 direction,float limit)const {
+    const auto ray=Normalize(direction);
+    return Add(origin,Scale(ray,NearestCoverHit(origin,ray,std::clamp(limit,0.f,300.f))));
 }
 
 bool Simulation::LineOfSight(Vec3 start, Vec3 end) const {
@@ -344,6 +385,17 @@ void Simulation::DamageBot(int index, float damage, Team attacker, bool isPlayer
     }
 }
 
+int Simulation::NearestVehicle(Vec3 origin,Vec3 direction,Team attacker,float& maxDistance) const {
+    int index=-1;
+    for(size_t i=0;i<vehicleTargets_.size();++i) {
+        const auto& v=vehicleTargets_[i];
+        if(!v.active||v.team==attacker)continue;
+        const float d=RaySphere(origin,direction,v.center,v.radius);
+        if(d<maxDistance){maxDistance=d;index=static_cast<int>(i);}
+    }
+    return index;
+}
+
 ShotResult Simulation::FirePlayer(Vec3 origin,Vec3 direction,bool aiming) {
     ShotResult result{};
     if (player_.health <= 0 || player_.ammo <= 0 || player_.fireCooldown > 0 || player_.reloadTime > 0) return result;
@@ -353,6 +405,7 @@ ShotResult Simulation::FirePlayer(Vec3 origin,Vec3 direction,bool aiming) {
     --player_.ammo;
     player_.fireCooldown = spec.fireInterval;
     result.fired = true;
+    NoteShot(origin,player_.weaponIndex,player_.options.quiet,true);
     if (spec.projectileSpeed > 0.0f) {
         const Vec3 scatter = ApplySpread(ray, spec, ++shotCounter_);
         ProjectileState projectile;
@@ -369,16 +422,18 @@ ShotResult Simulation::FirePlayer(Vec3 origin,Vec3 direction,bool aiming) {
     const int pellets = std::max(1, spec.pellets);
     for (int pellet = 0; pellet < pellets; ++pellet) {
         const Vec3 scatter = ApplySpread(ray, spec, ++shotCounter_);
-        float nearest = NearestCoverHit(origin, scatter, spec.range);
-        const Vec3 impact = Add(origin, Scale(scatter, nearest));
-        int hitIndex = -1;
+        int cover=-1;
+        float nearest = NearestCoverHit(origin, scatter, spec.range,&cover);
+        int vehicle=NearestVehicle(origin,scatter,Team::Blue,nearest);
+        const Vec3 impact = Add(origin,Scale(scatter,nearest));
+        int hitIndex=-1;
         for (size_t i = 0; i < bots_.size(); ++i) {
             const auto& bot = bots_[i];
             if (bot.team != Team::Red || bot.health <= 0) continue;
             const float hit = RayBot(origin, scatter, bot);
             if (hit < nearest) {
                 nearest = hit;
-                hitIndex = static_cast<int>(i);
+                hitIndex=static_cast<int>(i);vehicle=-1;
             }
         }
         if (pellet == 0) result.impact = impact;
@@ -388,7 +443,10 @@ ShotResult Simulation::FirePlayer(Vec3 origin,Vec3 direction,bool aiming) {
             result.impact = Add(origin, Scale(scatter, nearest));
             DamageBot(hitIndex, spec.damage, Team::Blue, true);
             result.killed = result.killed || bots_[static_cast<size_t>(hitIndex)].health <= 0;
-        }
+        } else if(vehicle>=0) {
+            vehicleDamage_[vehicle]+=spec.damage;
+            result.hit=true;result.hitVehicleIndex=vehicle;result.impact=impact;
+        } else if(cover>=0) DamageStructure(static_cast<size_t>(cover),spec.damage);
     }
     return result;
 }
@@ -400,6 +458,7 @@ ShotResult Simulation::FireVehicleWeapon(Vec3 origin, Vec3 direction, float dama
     const Vec3 ray = Normalize(direction);
     if (Length(ray) < 0.001f) return result;
     result.fired = true;
+    NoteShot(origin,blastRadius>0?6:4,false,attacker==Team::Blue);
     if (blastRadius > 0) {
         ProjectileState rocket;
         rocket.position = origin;
@@ -412,32 +471,33 @@ ShotResult Simulation::FireVehicleWeapon(Vec3 origin, Vec3 direction, float dama
         result.impact = Add(origin, Scale(ray, 1.5f));
         return result;
     }
-    float nearest = NearestCoverHit(origin, ray, 200.0f);
+    int cover=-1;
+    float nearest = NearestCoverHit(origin, ray, 200.0f,&cover);
+    int vehicle=NearestVehicle(origin,ray,attacker,nearest);
     int botHit = -1;
     for (size_t i = 0; i < bots_.size(); ++i) {
         if (bots_[i].team == attacker || bots_[i].health <= 0) continue;
         const float distance = RayBot(origin, ray, bots_[i]);
         if (distance < nearest) {
             nearest = distance;
-            botHit = static_cast<int>(i);
+            botHit = static_cast<int>(i);vehicle=-1;
         }
     }
-    result.impact = Add(origin, Scale(ray, nearest));
-    if (botHit >= 0) {
-        result.hit = true;
-        result.hitBotIndex = botHit;
-        DamageBot(botHit, damage, attacker, attacker == Team::Blue);
-        result.killed = bots_[static_cast<size_t>(botHit)].health <= 0;
+    bool playerHit=false;
+    if(attacker==Team::Red&&player_.health>0){
+        const float hit=RaySphere(origin,ray,Add(player_.position,{0,-.5f,0}),.65f);
+        if(hit<nearest){nearest=hit;playerHit=true;botHit=vehicle=-1;}
     }
-    if (attacker == Team::Red && player_.health > 0) {
-        const float playerHit = RaySphere(origin, ray, Add(player_.position, {0, -0.5f, 0}), 0.65f);
-        if (playerHit < nearest) {
-            HurtPlayer(damage,origin);
-            result.hit=true;
-            result.impact=Add(origin,Scale(ray,playerHit));
-            result.killed=player_.health<=0;
-        }
-    }
+    result.impact=Add(origin,Scale(ray,nearest));
+    if(playerHit){
+        HurtPlayer(damage,origin);result.hit=true;result.killed=player_.health<=0;
+    }else if(botHit>=0) {
+        result.hit=true;result.hitBotIndex=botHit;
+        DamageBot(botHit,damage,attacker,attacker==Team::Blue);
+        result.killed=bots_[botHit].health<=0;
+    }else if(vehicle>=0){
+        vehicleDamage_[vehicle]+=damage;result.hit=true;result.hitVehicleIndex=vehicle;
+    }else if(cover>=0)DamageStructure(static_cast<size_t>(cover),damage);
     return result;
 }
 
@@ -452,8 +512,10 @@ void Simulation::TickProjectiles(float dt) {
         const float distance = Length(projectile.velocity)*dt;
         const Vec3 direction = Normalize(projectile.velocity);
         float impactDistance = NearestCoverHit(projectile.position, direction, distance);
-        bool impact = impactDistance < distance;
-        if (projectile.position.y + projectile.velocity.y*dt <= 0.0f) {
+        bool impact=impactDistance<distance;
+        if(NearestVehicle(projectile.position,direction,projectile.team,impactDistance)>=0)impact=true;
+        const auto next=Add(projectile.position,Scale(projectile.velocity,dt));
+        if (next.y <= GroundAt(next.x,next.z)) {
             impact = true;
             impactDistance = std::min(impactDistance, distance);
         }
@@ -468,7 +530,17 @@ void Simulation::TickProjectiles(float dt) {
         projectile.position = Add(projectile.position, Scale(direction, impactDistance));
         projectile.remainingLife -= dt;
         if (impact || projectile.remainingLife <= 0) {
-            explosions_.push_back({projectile.position, 0});
+            explosions_.push_back({projectile.position,0,projectile.splashRadius,++blastSerial_});
+            for(size_t j=obstacles_.size();j>0;--j) {
+                const auto& box=obstacles_[j-1];
+                if(box.structure<=0)continue;
+                const auto sep=Subtract(projectile.position,box.center);
+                const Vec3 miss{std::max(0.f,std::fabs(sep.x)-box.size.x*.5f),
+                                std::max(0.f,std::fabs(sep.y)-box.size.y*.5f),
+                                std::max(0.f,std::fabs(sep.z)-box.size.z*.5f)};
+                const float d=Length(miss);
+                if(d<projectile.splashRadius)DamageStructure(j-1,projectile.damage*(1.f-d/projectile.splashRadius));
+            }
             if (projectile.team == Team::Red && player_.health > 0) {
                 const float fromPlayer = Length(Subtract(player_.position, projectile.position));
                 if (fromPlayer < projectile.splashRadius) {
@@ -636,6 +708,7 @@ void Simulation::TickSmall(float dt) {
         // Keep the side step subordinate to route following in tight passages.
         if (neighbors) velocity=Add(velocity,Scale(separation,2.65f/std::sqrt(static_cast<float>(neighbors))));
         bot.position=TryMove(bot.position,Scale(velocity,dt),kBotRadius,static_cast<int>(i));
+        if(floor_)bot.position.y=GroundAt(bot.position.x,bot.position.z);
 
         if (!engageEnemy || bot.fireCooldown>0 || bot.botReload>0 || bot.reactionTime>0 || !validEnemy(enemy)) continue;
         const Vec3 newEye=Add(bot.position,{0,1.4f,0});
@@ -648,6 +721,7 @@ void Simulation::TickSmall(float dt) {
         const float balance=diverseBots_?std::clamp(botKit.damage*.23f+
             (botKit.pellets>1?4.7f:0.0f),7.3f,14.4f):13.0f;
         if(diverseBots_ && --bot.ammo<=0) bot.botReload=botKit.reloadSeconds*.7f;
+        NoteShot(newEye,bot.weaponIndex,false,false);
         if(enemy==kPlayerTarget) HurtPlayer(diverseBots_?balance*.77f:9.0f,newEye);
         else DamageBot(enemy,balance,bot.team,false);
     }

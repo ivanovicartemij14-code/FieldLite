@@ -7,7 +7,7 @@
 
 namespace fieldlite {
 
-enum class MatchMode { Battle, Skirmish };
+enum class MatchMode { Battle, Skirmish, Hardpoint };
 enum class MatchEndReason { None, ScoreLimit, ControlDrain, CasualtyDrain, TimeLimit };
 
 struct MatchOutcome {
@@ -16,6 +16,7 @@ struct MatchOutcome {
     int blueTickets = 0, redTickets = 0;
     int blueFrags = 0, redFrags = 0;
     int bluePoints = 0, redPoints = 0;
+    int blueZone=0,redZone=0;
 };
 
 // Owner: -1 neutral, 0 blue, 1 red. Influence: +1 blue, -1 red.
@@ -36,6 +37,7 @@ struct MatchSettings {
     float captureSeconds = 7.0f;
     float bleedInterval = 3.0f;
     int scoreLimit = 60;
+    float sectorSeconds=38.f;
 };
 
 class MatchState {
@@ -56,6 +58,10 @@ public:
     int Winner() const; // -1 ongoing, 0 blue, 1 red, 2 draw
     MatchMode Mode() const { return settings_.mode; }
     int ScoreLimit() const { return settings_.scoreLimit; }
+    int ActiveHardpoint() const;
+    float HardpointRemaining() const { return settings_.sectorSeconds-sectorClock_; }
+    int BlueZone() const { return static_cast<int>(zoneScore_[0]+.001f); }
+    int RedZone() const { return static_cast<int>(zoneScore_[1]+.001f); }
 
 private:
     std::vector<CapturePointState> points_;
@@ -67,6 +73,10 @@ private:
     MatchEndReason endReason_ = MatchEndReason::None;
     int timedWinner_ = -1;
     float bleedAccumulator_ = 0.0f;
+    float sectorClock_=0;
+    size_t sectorIndex_=0;
+    float zoneScore_[2]{};
+    std::vector<size_t> sectorOrder_;
 };
 
 } // namespace fieldlite

@@ -25,18 +25,24 @@ struct CombatHudFrame {
     const char* equipment=nullptr;
     const char* scoreLabel=nullptr;
     const char* fireMode=nullptr;
+    const char* movementStatus=nullptr;
+    const char* objectiveStatus=nullptr;
+    float stamina01=-1.f;
 };
 
 class CombatHud {
     struct FeedRow { std::string actor, victim; Color team{}; float age=0; };
-    static constexpr Color White{235,238,238,255}, Muted{166,176,178,255};
-    static constexpr Color Blue{141,181,198,255}, Red{215,139,130,255};
-    static constexpr Color Gold{225,188,136,255}, Teal{178,191,182,255};
-    static constexpr Color Dark{24,27,28,220};
+    static constexpr Color White{242,243,235,255}, Muted{185,196,185,255};
+    static constexpr Color Blue{145,204,232,255}, Red{245,155,134,255};
+    static constexpr Color Gold{232,202,128,255}, Teal{204,225,129,255};
+    static constexpr Color Dark{23,30,27,232};
     std::array<FeedRow,4> events_{};
     std::size_t count_=0;
     float health_=100, spread_=7, hit_=0, damage_=0;
-    bool first_=true;
+    float visibility_=0, reload_=0, ammoPulse_=0, modePulse_=0, objectivePulse_=0, movementPulse_=0;
+    int previousAmmo_=-1;
+    std::string mode_, movement_, objective_;
+    bool first_=true, wasVisible_=true;
 
     static const char* text(const char* x,const char* fallback) {
         return x && *x ? x : fallback;
@@ -71,8 +77,9 @@ class CombatHud {
         label(str.c_str(),x,y,sc,size,c);
     }
     static void panel(Rectangle r,Color accent,float a) {
-        DrawRectangleRec(r,alpha(Dark,a*.93f));
-        rect(r.x,r.y,r.width,1,alpha(accent,.24f*a));
+        DrawRectangleRounded(r,.20f,6,alpha(accent,.31f*a));
+        if(r.width>2&&r.height>2)
+            DrawRectangleRounded({r.x+1,r.y+1,r.width-2,r.height-2},.20f,6,alpha(Dark,a));
     }
     static float viewportScale(const CombatHudFrame& v,const CombatHudSettings& s) {
         return std::clamp(std::min(v.width/1280.f,v.height/720.f)*std::clamp(s.scale,.70f,1.35f),.37f,1.6f);
@@ -161,77 +168,125 @@ public:
     Rectangle MinimapRect(const CombatHudFrame& v,const CombatHudSettings& s) const {
         if(!s.visible || !s.minimap || s.opacity<=.01f) return {};
         const float sc=viewportScale(v,s);
-        const float gap=18*sc, size=124*sc;
-        return {gap,v.height-gap-(50+8)*sc-size,size,size};
+        const float gap=18*sc, size=133*sc;
+        return {gap,v.height-gap-(66+10)*sc-size,size,size};
     }
 
     void Draw(const CombatHudFrame& v,const CombatHudSettings& s) {
         if(v.width<=0 || v.height<=0) return;
         const float dt=std::clamp(v.dt,0.f,.1f);
-        if(first_) { health_=v.health; first_=false; }
-        health_+=(v.health-health_)*unit(dt*10);
-        spread_+=(std::clamp(v.reticleSpread,1.5f,30.f)-spread_)*unit(dt*16);
+        const float fast=s.decorativeMotion?1-std::exp(-dt*13):1.f;
+        const float smooth=s.decorativeMotion?1-std::exp(-dt*8):1.f;
+        const char* mode=text(v.fireMode,v.automatic?"AUTO":"SEMI");
+        auto transition=[](std::string& value,const char* next,float& pulse,float decay) {
+            if(value!=next) { value=next; pulse=1.f; }
+            else pulse=std::max(0.f,pulse-decay);
+        };
+        transition(mode_,mode,modePulse_,dt*3);
+        transition(movement_,text(v.movementStatus,""),movementPulse_,dt*2);
+        transition(objective_,text(v.objectiveStatus,""),objectivePulse_,dt*2);
+        if(first_ || (s.visible&&!wasVisible_)) {
+            health_=v.health; visibility_=0; first_=false; previousAmmo_=v.ammo;
+        }
+        wasVisible_=s.visible;
+        visibility_+=(1.f-visibility_)*fast;
+        reload_+=(float(v.reloading)-reload_)*fast;
+        if(v.ammo!=previousAmmo_) {
+            if(v.ammo>previousAmmo_ || v.ammo<=4) ammoPulse_=1.f;
+            previousAmmo_=v.ammo;
+        }
+        ammoPulse_=std::max(0.f,ammoPulse_-dt*4);
+        if(!s.decorativeMotion) ammoPulse_=modePulse_=movementPulse_=objectivePulse_=0;
+        health_+=(v.health-health_)*smooth;
+        spread_+=(std::clamp(v.reticleSpread,1.5f,30.f)-spread_)*fast;
         hit_=std::max(unit(v.hit),hit_-dt*5);
         damage_=std::max(unit(v.damage),damage_-dt*2);
         for(std::size_t i=0;i<count_;++i) events_[i].age+=dt;
         while(count_ && events_[count_-1].age>=5.5f) --count_;
         if(!s.visible) return;
-        const float sc=viewportScale(v,s),a=unit(s.opacity);
+        const float sc=viewportScale(v,s),a=unit(s.opacity)*(.55f+.45f*visibility_);
         if(a<=.01f) return;
-        const float x=v.width*.5f, pad=18*sc;
-        const float bot=v.height-pad;
-        const float h=50*sc,leftW=124*sc,rightW=186*sc;
+        const float x=v.width*.5f, pad=18*sc, bot=v.height-pad;
+        const float h=66*sc,leftW=133*sc,rightW=194*sc;
         const Color hp=health_<=28 ? Red : health_<=58 ? Gold : Teal;
         char b[48]{};
 
-        // Keep the essentials at the peripheral edges of the view.
         panel({pad,bot-h,leftW,h},hp,a);
-        label("HEALTH",pad+9*sc,bot-39*sc,sc,10,alpha(Muted,a));
+        label("HEALTH",pad+11*sc,bot-53*sc,sc,12,alpha(Muted,a));
         std::snprintf(b,sizeof(b),"%d",int(std::round(std::clamp(health_,0.f,100.f))));
-        label(b,pad+leftW-9*sc-measure(b,sc,23),bot-43*sc,sc,23,alpha(White,a));
-        rect(pad+9*sc,bot-13*sc,leftW-18*sc,3*sc,alpha(Muted,.22f*a));
-        rect(pad+9*sc,bot-13*sc,(leftW-18*sc)*unit(health_/100.f),3*sc,alpha(hp,a));
+        label(b,pad+leftW-11*sc-measure(b,sc,29),bot-57*sc,sc,29,alpha(White,a));
+        const float meterStart=pad+11*sc, meterWidth=leftW-22*sc;
+        for(int i=0;i<5;++i) {
+            const float bucket=meterWidth/5, filled=unit(health_/20-i);
+            const float at=meterStart+bucket*i;
+            rect(at,bot-19*sc,bucket-2*sc,4*sc,alpha(Muted,a*.24f));
+            rect(at,bot-19*sc,(bucket-2*sc)*filled,4*sc,alpha(hp,a));
+        }
 
         const float xr=v.width-rightW-pad;
         const Color ammoColor=(v.ammo<5 ? Gold : White);
-        const char* mode=text(v.fireMode,v.automatic?"AUTO":"SEMI");
         panel({xr,bot-h,rightW,h},v.ammo<5 ? Gold : Muted,a);
         const float modeWidth=measure(mode,sc,10);
-        clipped(text(v.weaponName,"PRIMARY"),xr+9*sc,bot-43*sc,rightW-26*sc-modeWidth,sc,11,alpha(White,a));
-        label(mode,xr+rightW-9*sc-modeWidth,bot-43*sc,sc,10,alpha(Muted,a));
+        clipped(text(v.weaponName,"PRIMARY"),xr+11*sc,bot-55*sc,rightW-42*sc-modeWidth,sc,12,alpha(White,a));
+        const auto modeInk=flui::Blend(Muted,Teal,modePulse_*.66f+.18f);
+        const Rectangle modeChip{xr+rightW-modeWidth-24*sc,bot-58*sc,modeWidth+13*sc,15*sc};
+        DrawRectangleRounded(modeChip,.68f,6,alpha(modeInk,a*(.12f+.21f*modePulse_)));
+        label(mode,modeChip.x+6*sc,bot-56*sc,sc,10,alpha(modeInk,a));
         std::snprintf(b,sizeof(b),"%02d",std::max(0,v.ammo));
-        label(b,xr+9*sc,bot-29*sc,sc,22,alpha(ammoColor,a));
-        const float ammoText=measure(b,sc,22);
+        label(b,xr+11*sc,bot-38*sc,sc,27,alpha(flui::Blend(ammoColor,Teal,ammoPulse_*.36f),a));
+        const float ammoText=measure(b,sc,27);
         std::snprintf(b,sizeof(b),"/ %d",std::max(0,v.reserve));
-        const float reserveText=measure(b,sc,13);
-        label(b,xr+14*sc+ammoText,bot-24*sc,sc,13,alpha(Muted,a));
-        const float eqLeft=xr+21*sc+ammoText+reserveText;
-        const char* equipment=v.reloading?"RELOADING":v.equipment;
-        if(equipment && *equipment)
-            clipped(equipment,eqLeft,bot-21*sc,xr+rightW-8*sc-eqLeft,sc,10,alpha(v.reloading?Gold:Muted,a));
-        if(v.reloading)
-            rect(xr+9*sc,bot-4*sc,(rightW-18*sc)*unit(v.reloadProgress),2*sc,alpha(Gold,a));
+        label(b,xr+17*sc+ammoText,bot-29*sc,sc,13,alpha(Muted,a));
+        if(v.equipment && *v.equipment && reload_<.98f)
+            clipped(v.equipment,xr+11*sc,bot-12*sc,rightW-22*sc,sc,10,alpha(Muted,a*(1-reload_)));
+        if(reload_>.02f) {
+            label("RELOADING",xr+rightW-11*sc-measure("RELOADING",sc,10),bot-26*sc,sc,10,alpha(Gold,a*reload_));
+            rect(xr+11*sc,bot-9*sc,rightW-22*sc,3*sc,alpha(Muted,a*reload_*.25f));
+            rect(xr+11*sc,bot-9*sc,(rightW-22*sc)*unit(v.reloadProgress),3*sc,alpha(Gold,a*reload_));
+        }
 
-        const float sy=pad+(s.compass ? 35*sc : 0);
-        const float sw=132*sc;
-        panel({x-sw*.5f,sy,sw,21*sc},Muted,a*.85f);
+        const float sy=pad+(s.compass ? 39*sc : 0), sw=155*sc;
+        panel({x-sw*.5f,sy,sw,30*sc},Muted,a);
         std::snprintf(b,sizeof(b),"%d",std::max(0,v.blueScore));
-        label(b,x-sw*.5f+8*sc,sy+4*sc,sc,12,alpha(Blue,a));
+        label(b,x-sw*.5f+10*sc,sy+6*sc,sc,15,alpha(Blue,a));
         std::snprintf(b,sizeof(b),"%d",std::max(0,v.redScore));
-        label(b,x+sw*.5f-8*sc-measure(b,sc,12),sy+4*sc,sc,12,alpha(Red,a));
-        center(text(v.scoreLabel,"TICKETS"),x,sy+5*sc,sc,10,alpha(Muted,a));
+        label(b,x+sw*.5f-10*sc-measure(b,sc,15),sy+6*sc,sc,15,alpha(Red,a));
+        center(text(v.scoreLabel,"TICKETS"),x,sy+8*sc,sc,11,alpha(Muted,a));
+        const float barW=sw-20*sc;
+        const float ratio=(std::max(0,v.blueScore)+1.f)/(std::max(0,v.blueScore)+std::max(0,v.redScore)+2.f);
+        rect(x-barW*.5f,sy+24*sc,barW*ratio,2*sc,alpha(Blue,a*.64f));
+        rect(x-barW*.5f+barW*ratio,sy+24*sc,barW*(1-ratio),2*sc,alpha(Red,a*.64f));
         if(s.compass) compass(x,pad,sc,a,v.yawRadians);
+
+        if(!objective_.empty()) {
+            const float w=std::min(239*sc,float(measure(objective_.c_str(),sc,11))+26*sc);
+            const float y=sy+(37+objectivePulse_*3)*sc;
+            panel({x-w*.5f,y,w,21*sc},Teal,a*.92f);
+            clipped(objective_.c_str(),x-w*.5f+13*sc,y+4*sc,w-26*sc,sc,11,
+                    alpha(flui::Blend(White,Teal,objectivePulse_*.6f),a));
+        }
+        if(!movement_.empty() || v.stamina01>=0.f) {
+            const float w=132*sc,y=bot-(36-3*movementPulse_)*sc;
+            panel({x-w*.5f,y,w,28*sc},Teal,a*.88f);
+            center(movement_.c_str(),x,y+6*sc,sc,12,alpha(flui::Blend(White,Teal,movementPulse_*.6f),a));
+            if(v.stamina01>=0.f) {
+                rect(x-w*.5f+10*sc,y+23*sc,w-20*sc,2*sc,alpha(Muted,a*.25f));
+                rect(x-w*.5f+10*sc,y+23*sc,(w-20*sc)*unit(v.stamina01),2*sc,alpha(Teal,a));
+            }
+        }
 
         const Rectangle map=MinimapRect(v,s);
         if(map.width>0) {
-            const Color edge=alpha(Muted,.40f*a);
-            rect(map.x,map.y-1,map.width,1,edge);
-            rect(map.x,map.y+map.height,map.width,1,edge);
-            rect(map.x-1,map.y,1,map.height,edge);
-            rect(map.x+map.width,map.y,1,map.height,edge);
-            const float nameY=map.y-20*sc;
-            rect(map.x,nameY,map.width,16*sc,alpha(Dark,a*.88f));
-            clipped(text(v.mapName,"FIELDLITE"),map.x+5*sc,nameY+3*sc,map.width-10*sc,sc,10,alpha(White,a));
+            const Color edge=alpha(Muted,.65f*a);
+            const float t=8*sc;
+            for(float q:{0.f,1.f}) for(float r:{0.f,1.f}) {
+                const float bx=map.x+q*map.width, by=map.y+r*map.height;
+                rect(bx-(q?t:1),by-(r?0:1),t+1,1,edge);
+                rect(bx-(q?0:1),by-(r?t:1),1,t+1,edge);
+            }
+            const float nameY=map.y-24*sc;
+            panel({map.x,nameY,map.width,19*sc},Muted,a);
+            clipped(text(v.mapName,"FIELDLITE"),map.x+8*sc,nameY+3*sc,map.width-16*sc,sc,11,alpha(White,a));
         }
         if(s.feed) feed(v.width-pad,pad+3*sc,sc,a,s.decorativeMotion);
         reticle(v,sc,a);

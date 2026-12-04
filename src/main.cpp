@@ -1,4 +1,6 @@
 #include "Simulation.hpp"
+#include "GameSession.hpp"
+#include "TerrainRender.hpp"
 #include "DemoTimeline.hpp"
 #include "FireInputGate.hpp"
 #include "SceneDetail.hpp"
@@ -33,6 +35,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <map>
+#include <set>
 #include <cstdlib>
 #include <memory>
 #include <string>
@@ -70,334 +73,13 @@ void SmallLabel(const char* label,int x,int y,int size=17,Color color=kMuted) {
 }
 void Panel(Rectangle r) { flui::PanelBox(r); }
 
-bool PointBlocked(f::Vec3 position, const std::vector<f::Obstacle>& obstacles,
-                  float radius = 0.6f) {
-    for (const auto& box : obstacles) {
-        const float dx = std::fabs(position.x-box.center.x);
-        const float dz = std::fabs(position.z-box.center.z);
-        if (dx < box.size.x*0.5f+radius && dz < box.size.z*0.5f+radius) return true;
-    }
-    return false;
-}
-
-f::Scenario CreateScenario(const f::MapPreset& map, int botsPerTeam) {
-    f::Scenario scenario;
-    scenario.diverseBots=true;
-    scenario.mapHalfSize = map.halfSize;
-    scenario.obstacles = map.obstacles;
-    scenario.player.position = f::Add(map.blueSpawn, {0, 1.65f, 0});
-    for (int team = 0; team < 2; ++team) {
-        const f::Vec3 base = team == 0 ? map.blueSpawn : map.redSpawn;
-        const float forward = team == 0 ? 1.0f : -1.0f;
-        for (int n = 0; n < botsPerTeam; ++n) {
-            f::BotState bot;
-            bot.team = team == 0 ? f::Team::Blue : f::Team::Red;
-            // Staggered sections leave walkable gaps and avoid a shoulder-to-
-            // shoulder wall of allies blocking the player's opening view.
-            const int row = n/8;
-            const float lateral = (n%8-3.5f)*3.0f + (row%2)*1.2f;
-            bot.position = f::Add(base, {lateral, 0, forward*(row*2.8f+3.0f)});
-            bot.position.x = std::clamp(bot.position.x, -map.halfSize+1, map.halfSize-1);
-            bot.position.z = std::clamp(bot.position.z, -map.halfSize+1, map.halfSize-1);
-            if (PointBlocked(bot.position, map.obstacles)) bot.position = base;
-            bot.spawn = bot.position;
-            bot.fireCooldown = 0.3f + 0.12f*(n%7);
-            bot.strafePhase = 0.7f*n + static_cast<float>(team);
-            scenario.bots.push_back(bot);
-        }
-    }
-    return scenario;
-}
-
-std::vector<f::CapturePointState> CreateFlags(const f::MapPreset& map) {
-    std::vector<f::CapturePointState> result;
-    for (const auto& flag : map.controlPoints) {
-        f::CapturePointState state;
-        state.name = flag.name;
-        state.position = flag.position;
-        state.radius = flag.radius;
-        state.owner = flag.initialOwner;
-        state.influence = flag.initialOwner == 0 ? 1.0f : flag.initialOwner == 1 ? -1.0f : 0.0f;
-        result.push_back(state);
-    }
-    return result;
-}
-
-std::vector<f::VehicleState> CreateVehicles(const f::MapPreset& map) {
-    std::vector<f::VehicleState> result;
-    for (int team = 0; team < 2; ++team) {
-        for (int type = 0; type < 6; ++type) {
-            f::VehicleState vehicle;
-            vehicle.type = static_cast<f::VehicleType>(type);
-            vehicle.team = team == 0 ? f::Team::Blue : f::Team::Red;
-            const f::VehicleSpec& spec = f::GetVehicleSpec(vehicle.type);
-            vehicle.health = spec.maxHealth;
-            const f::Vec3 spawn = team == 0 ? map.blueSpawn : map.redSpawn;
-            vehicle.position = f::Add(spawn, {(type-2.5f)*3.7f, 0, team == 0 ? -5.0f : 5.0f});
-            vehicle.position.x = std::clamp(vehicle.position.x, -map.halfSize+3.0f, map.halfSize-3.0f);
-            vehicle.position.z = std::clamp(vehicle.position.z, -map.halfSize+3.0f, map.halfSize-3.0f);
-            vehicle.yaw = team == 0 ? 0.0f : PI;
-            result.push_back(vehicle);
-        }
-    }
-    return result;
-}
-
-struct RoundConfig {
-    int mapIndex = 1;
-    int botCount = 12;
-    f::MatchSettings rules{};
-    float timeLimit = 0; // 0 means no time limit
-};
-
-f::MapPreset MapForRound(const RoundConfig& setup) {
-    auto map=f::MakeMapPreset(setup.mapIndex);
-    if(setup.timeLimit>0.f && !map.hasWater && !map.railYard) {
-        const auto spawn=map.blueSpawn;
-        map.obstacles.push_back({{spawn.x+5.f,.48f,spawn.z+3.f},{2.5f,.96f,.86f}});
-    }
-    return map;
-}
-
-struct GameSession {
-    const RoundConfig config;
-    f::DemoTimeline demoTimeline;
-    f::MapPreset map;
-    f::Simulation sim;
-    f::MatchState match;
-    std::vector<f::VehicleState> vehicles;
-    std::vector<f::Vec3> vehicleHeadings;
-    std::vector<float> headingRefresh;
-    std::vector<f::Vec3> previousExplosionPositions;
-    float objectiveTimer = 0.0f;
-    float matchTime = 0.0f;
-    float squadMessageTimer = 0.0f;
-    int lastSquadCount = 0;
-    int lastBlueKills = 0;
-    int lastRedKills = 0;
-    int mounted = -1;
-
-    bool hasDeployed = false;
-    int initialFlag = -1;
-    int initialWeapon = 0;
-
-    explicit GameSession(RoundConfig setup)
-        : config(setup), demoTimeline(setup.timeLimit > 0),
-          map(MapForRound(setup)),
-          sim(CreateScenario(map, setup.botCount)), match(CreateFlags(map), setup.rules),
-          vehicles(CreateVehicles(map)) {
-        sim.SetRespawnPoint(f::Add(map.blueSpawn, {0, 1.65f, 0}));
-        vehicleHeadings.resize(vehicles.size());
-        headingRefresh.resize(vehicles.size());
-        for (size_t i = 0; i < headingRefresh.size(); ++i)
-            headingRefresh[i] = static_cast<float>(i%5)*0.1f;
-    }
-
-    void Deploy(int flagIndex, int weaponIndex) {
-        if (!hasDeployed) {
-            hasDeployed = true;
-            initialFlag = flagIndex;
-            initialWeapon = weaponIndex;
-        }
-        const f::Vec3 anchor = flagIndex < 0 ? map.blueSpawn : match.FriendlySpawn(
-            f::Team::Blue, static_cast<size_t>(flagIndex), map.blueSpawn);
-        f::Vec3 spawn = anchor;
-        // Capture-point centers contain an actual flag mast. Starting at the
-        // center clips the first-person camera into the mast mesh.
-        const std::array<f::Vec3, 8> positions{{
-            {5, 0, -5}, {-5, 0, -5}, {5, 0, 5}, {-5, 0, 5},
-            {7, 0, 0}, {-7, 0, 0}, {0, 0, -7}, {0, 0, 7}
-        }};
-        for (const auto& offset : positions) {
-            const f::Vec3 candidate = f::Add(anchor, offset);
-            if (std::fabs(candidate.x) > map.halfSize-2 ||
-                std::fabs(candidate.z) > map.halfSize-2 ||
-                PointBlocked(candidate, map.obstacles, 0.8f)) continue;
-            bool occupied=false;
-            for(const auto& v:vehicles) if(v.altitude<2.f&&v.health>0&&
-               std::hypot(candidate.x-v.position.x,candidate.z-v.position.z)<3.8f) occupied=true;
-            if(occupied) continue;
-            spawn = candidate;
-            break;
-        }
-        sim.SetRespawnPoint(f::Add(spawn, {0, 1.65f, 0}));
-        sim.SetPlayerPosition(f::Add(spawn, {0, 1.65f, 0}));
-        sim.SelectWeapon(weaponIndex);
-    }
-
-    f::Vec3 ClosestObjective(f::Team team) const {
-        const f::Vec3 base = team == f::Team::Blue ? map.blueSpawn : map.redSpawn;
-        f::Vec3 best = {0, 0, 0};
-        float bestScore = 1.0e9f;
-        for (const auto& point : match.Points()) {
-            if (point.owner == (team == f::Team::Blue ? 0 : 1)) continue;
-            const f::Vec3 delta = f::Subtract(point.position, base);
-            const float distance = delta.x*delta.x + delta.z*delta.z;
-            if (distance < bestScore) { bestScore = distance; best = point.position; }
-        }
-        if (bestScore == 1.0e9f && !match.Points().empty()) {
-            best = match.Points()[match.Points().size()/2].position;
-        }
-        return best;
-    }
-
-    std::vector<f::Vec3> Fronts(f::Team team) const {
-        const int ours=team==f::Team::Blue?0:1;
-        const auto base=ours==0?map.blueSpawn:map.redSpawn;
-        struct Ranked { float priority; f::Vec3 position; };
-        std::vector<Ranked> targets;
-        for(const auto& p:match.Points()){
-            if(p.owner==ours&&!p.contested)continue;
-            const auto v=f::Subtract(p.position,base);
-            targets.push_back({std::hypot(v.x,v.z)-(p.contested?15.f:0.f),p.position});
-        }
-        std::stable_sort(targets.begin(),targets.end(),[](auto a,auto b){return a.priority<b.priority;});
-        std::vector<f::Vec3> positions;
-        for(size_t i=0;i<std::min<size_t>(3,targets.size());++i)positions.push_back(targets[i].position);
-        if(positions.empty())positions.push_back(ClosestObjective(team));
-        return positions;
-    }
-
-    void DamageVehicleRay(f::Vec3 start, f::Vec3 direction, float damage,
-                          f::Team attacker) {
-        const f::Vec3 ray = f::Normalize(direction);
-        float nearest = 200.0f;
-        int hit = -1;
-        for (size_t i = 0; i < vehicles.size(); ++i) {
-            const auto& v = vehicles[i];
-            if (v.health <= 0 || v.team == attacker) continue;
-            const f::Vec3 center = f::Add(v.position, {0, 1.25f, 0});
-            const f::Vec3 relative = f::Subtract(center, start);
-            const float projected = relative.x*ray.x + relative.y*ray.y + relative.z*ray.z;
-            if (projected <= 0 || projected >= nearest) continue;
-            const f::Vec3 miss = f::Subtract(relative, f::Scale(ray, projected));
-            const float radius = v.type == f::VehicleType::Plane ? 3.4f :
-                v.type == f::VehicleType::Tank ? 2.5f :
-                v.type == f::VehicleType::Helicopter ? 2.6f : 1.9f;
-            if (f::Length(miss) <= radius && sim.LineOfSight(start, center)) {
-                nearest = projected;
-                hit = static_cast<int>(i);
-            }
-        }
-        if (hit >= 0) vehicles[static_cast<size_t>(hit)].health = std::max(
-            0.0f, vehicles[static_cast<size_t>(hit)].health-damage);
-    }
-
-    void Tick(float dt) {
-        dt = demoTimeline.Advance(dt);
-        if (dt <= 0.0f) return;
-        matchTime += dt;
-        squadMessageTimer = std::max(0.0f, squadMessageTimer-dt);
-        objectiveTimer -= dt;
-        if (objectiveTimer <= 0.0f) {
-            sim.SetTeamObjectives(f::Team::Blue,Fronts(f::Team::Blue));
-            sim.SetTeamObjectives(f::Team::Red,Fronts(f::Team::Red));
-            objectiveTimer = 1.0f;
-        }
-        sim.Tick(dt);
-        // Projectiles are resolved by the simulation; apply their blast to
-        // vehicle armor once per new explosion, including friendly fire.
-        std::vector<f::Vec3> activeExplosions;
-        for (const auto& blast : sim.Explosions()) {
-            activeExplosions.push_back(blast.position);
-            bool known = false;
-            for (const auto& previous : previousExplosionPositions) {
-                if (f::Length(f::Subtract(blast.position, previous)) < 0.05f) {
-                    known = true;
-                    break;
-                }
-            }
-            if (known) continue;
-            for (auto& vehicle : vehicles) {
-                if (vehicle.health <= 0) continue;
-                const float distance = f::Length(f::Subtract(vehicle.position, blast.position));
-                if (distance < 6.0f) {
-                    vehicle.health = std::max(0.0f, vehicle.health -
-                        120.0f*(1.0f-distance/6.0f));
-                }
-            }
-        }
-        previousExplosionPositions.swap(activeExplosions);
-        // Lightweight vehicle units. Blue vehicles remain accessible at their
-        // base initially; red vehicles begin a flank after a short delay.
-        // An unoccupied vehicle steers toward capture objectives, with a
-        // grid path direction for the land vehicles.
-        for (size_t vi = 0; vi < vehicles.size(); ++vi) {
-            auto& vehicle = vehicles[vi];
-            if (vehicle.occupied || vehicle.health <= 0.0f) continue;
-            const bool friendly = vehicle.team == f::Team::Blue;
-            const float activationDelay = config.timeLimit > 0 ? 16.0f : (friendly ? 24.0f : 5.0f);
-            const bool dormant = matchTime < activationDelay;
-            const auto& spec = f::GetVehicleSpec(vehicle.type);
-            f::VehicleInput input;
-            if (!dormant) {
-                const f::Vec3 objective = ClosestObjective(vehicle.team);
-                const f::Vec3 between = f::Subtract(objective, vehicle.position);
-                const float distance = std::hypot(between.x, between.z);
-                headingRefresh[vi] -= dt;
-                if (headingRefresh[vi] <= 0) {
-                    vehicleHeadings[vi] = spec.airborne ? f::Normalize({between.x, 0, between.z}) :
-                        f::NavigateTowards(vehicle.position, objective, map.obstacles,
-                                           map.halfSize, 1.5f);
-                    headingRefresh[vi] = 0.55f + static_cast<float>(vi%4)*0.12f;
-                }
-                const f::Vec3 heading = vehicleHeadings[vi];
-                if (f::Length(heading) > 0.1f && distance > 5.0f) {
-                    const float desiredYaw = std::atan2(heading.x, heading.z);
-                    const float error = std::remainder(desiredYaw-vehicle.yaw, 2.0f*PI);
-                    input.steer = std::clamp(-error*2.1f, -1.0f, 1.0f);
-                    input.throttle = std::fabs(error) > 1.45f ? 0.28f : 0.8f;
-                } else input.brake = true;
-                if (vehicle.type == f::VehicleType::Helicopter)
-                    input.lift = vehicle.altitude < 7.0f ? 0.75f : 0.0f;
-                if (vehicle.type == f::VehicleType::Plane)
-                    input.pitch = vehicle.altitude < 8.0f ? 0.45f : 0.0f;
-            } else input.brake = true;
-            const f::Vec3 previous = vehicle.position;
-            const float previousAltitude = vehicle.altitude;
-            f::StepVehicle(vehicle, input, dt);
-            const bool outside = std::fabs(vehicle.position.x) > map.halfSize-2.3f ||
-                                 std::fabs(vehicle.position.z) > map.halfSize-2.3f;
-            const bool building = vehicle.altitude < 5.0f &&
-                                  PointBlocked(vehicle.position, map.obstacles, 1.7f);
-            if (outside || building) {
-                vehicle.position = previous;
-                vehicle.altitude = previousAltitude;
-                vehicle.speed *= 0.18f;
-            }
-            if (dormant || friendly || vehicle.gunCooldown > 0.0f) continue;
-            f::Vec3 source = f::Add(vehicle.position, {0, 2.0f, 0});
-            f::Vec3 target{};
-            float bestDistance = 75.0f;
-            if (sim.Player().health > 0) {
-                target = f::Add(sim.Player().position, {0, -0.35f, 0});
-                bestDistance = f::Length(f::Subtract(target, source));
-            }
-            for (const auto& bot : sim.Bots()) {
-                if (bot.health <= 0 || bot.team != f::Team::Blue) continue;
-                const f::Vec3 candidate = f::Add(bot.position, {0, 1.15f, 0});
-                const float distance = f::Length(f::Subtract(candidate, source));
-                if (distance < bestDistance) { target = candidate; bestDistance = distance; }
-            }
-            if (bestDistance < 58.0f && sim.LineOfSight(source, target)) {
-                const float blast = vehicle.type == f::VehicleType::Tank ? 4.0f :
-                    vehicle.type == f::VehicleType::Plane ? 2.4f : 0.0f;
-                const f::Vec3 direction = f::Normalize(f::Subtract(target, source));
-                sim.FireVehicleWeapon(source, direction,
-                                      spec.weaponDamage, blast, f::Team::Red);
-                if (blast <= 0.0f) DamageVehicleRay(source, direction,
-                                                     spec.weaponDamage, f::Team::Red);
-                vehicle.gunCooldown = vehicle.type == f::VehicleType::Tank ? 2.0f : 0.55f;
-            }
-        }
-        const auto& score = sim.Score();
-        while (lastBlueKills < score.blue) { match.RecordDeath(f::Team::Red); ++lastBlueKills; }
-        while (lastRedKills < score.red) { match.RecordDeath(f::Team::Blue); ++lastRedKills; }
-        match.Tick(dt, sim.Player().position, sim.Player().health > 0, sim.Bots());
-    }
-};
+using f::GameSession;
+using f::RoundConfig;
+using f::PointBlocked;
 
 flart::WorldAtmosphere gAtmosphere;
+flart::TerrainRender gTerrain;
+flart::WeatherFrame gCurrentWeather;
 flart::WaterReflection gWater;
 f::SunShadows gSun;
 constexpr float kSeaHeight=-.29f;
@@ -441,6 +123,17 @@ struct ImportedAsset {
 };
 struct ImportedAssets {
     std::map<std::string, ImportedAsset> items;
+    std::set<unsigned> ownedTextures;
+    void CollectTextures(const Model& model) {
+        for(int i=0;i<model.materialCount;++i) {
+            const auto* maps=model.materials[i].maps;
+            if(!maps)continue;
+            for(int j=0;j<=MATERIAL_MAP_BRDF;++j){
+                const auto id=maps[j].texture.id;
+                if(id&&id!=rlGetTextureIdDefault())ownedTextures.insert(id);
+            }
+        }
+    }
     bool enabled = true;
     static std::string FindFirst(const std::string& dir) {
         namespace fs = std::filesystem;
@@ -465,6 +158,7 @@ struct ImportedAssets {
             if (!FileExists(filename.c_str())) continue;
             ImportedAsset asset;
             asset.model = LoadModel(filename.c_str());
+            CollectTextures(asset.model);
             asset.loaded = asset.model.meshCount > 0;
             if (asset.loaded) {
                 asset.bounds = GetModelBoundingBox(asset.model);
@@ -508,6 +202,8 @@ struct ImportedAssets {
             "tidal-container-a","tidal-container-b","tidal-container-c","tidal-pile",
             "tidal-tug","tidal-buoy","tidal-ship"};
         LoadPack("scenery", "KENNEY SCENERY", importedScenery, std::size(importedScenery));
+        const char* vehicles[]={"jeep","apc","tank","helicopter","plane","boat"};
+        LoadPack("vehicles","VEHICLE ART",vehicles,std::size(vehicles));
         for(const char* item:f::kViewKeys)
             if(item && *item && !items.count(item)) LoadPack("viewmodels","VIEWMODEL",&item,1);
         LoadTroops();
@@ -561,6 +257,8 @@ struct ImportedAssets {
     void Unload() {
         for (auto& [key, asset] : items) if (asset.loaded) UnloadModel(asset.model);
         items.clear();
+        for(const auto id:ownedTextures)rlUnloadTexture(id);
+        ownedTextures.clear();
     }
 };
 ImportedAssets gImportedAssets;
@@ -666,9 +364,9 @@ void DrawGraniteDressing(float h, f::SceneDetail detail) {
     }
 }
 
-void DrawRailYardGround(float half, f::SceneDetail detail) {
+void DrawRailYardGround(float half, f::SceneDetail detail,bool groundDrawn) {
     // All tracks and perimeter landmarks are decoration, not simulation objects.
-    if(!gAtmosphere.DrawGround(flart::Surface::Gravel,{0,-.14f,0},{half*2,half*2},5.7f,{240,231,211,255}))
+    if(!groundDrawn&&!gAtmosphere.DrawGround(flart::Surface::Gravel,{0,-.14f,0},{half*2,half*2},5.7f,{240,231,211,255}))
         DrawPlane({0,-.14f,0},{half*2,half*2},{142,131,109,255});
     rlPushMatrix();rlScalef(half/54.f,1,half/54.f);
     gImportedAssets.DrawNative("horizon",{0,-.17f,0});
@@ -741,13 +439,66 @@ void DrawWaterSurface(float half,const Camera3D* camera,double clock,bool reflec
         DrawPlane({0,kSeaHeight,0},ocean,{76,139,152,255});
 }
 
+void DrawRange(const GameSession& game) {
+    const float h=game.map.halfSize;
+    if(!gAtmosphere.DrawGround(flart::Surface::Gravel,{0,-.12f,0},{h*2,h*2},5))
+        DrawPlane({0,-.12f,0},{h*2,h*2},{99,103,91,255});
+    gAtmosphere.DrawGround(flart::Surface::Asphalt,{0,-.045f,0},{46,67},4.0f);
+    for(const auto& part:game.sim.Obstacles())DrawArenaCover(part,false,false,false);
+    for(int lane=-2;lane<=2;++lane) {
+        const float x=lane*9.f;
+        DrawCube({x,.0f,-8},.11f,.014f,43,{190,180,118,255});
+        DrawCube({x,.0f,-30},5,.016f,.13f,{190,180,118,255});
+    }
+    for(const auto& t:game.range.Targets()) {
+        DrawCube({t.base.x,.45f,t.base.z},.13f,.90f,.14f,{69,82,76,255});
+        if(!t.active&&t.flash<=0)continue;
+        const Color plate=t.flash>0?Color{230,157,72,255}:Color{210,180,123,255};
+        const auto pos=V(t.center);
+        DrawCylinderEx({pos.x,pos.y,pos.z-.06f},{pos.x,pos.y,pos.z+.06f},t.radius,t.radius,24,plate);
+        DrawCylinderEx({pos.x,pos.y,pos.z-.065f},{pos.x,pos.y,pos.z-.063f},t.radius*.50f,t.radius*.50f,20,{76,83,74,255});
+        DrawCylinderEx({pos.x,pos.y,pos.z-.07f},{pos.x,pos.y,pos.z-.068f},t.radius*.18f,t.radius*.18f,16,{233,220,170,255});
+    }
+    if(game.range.Drill()==f::TrainingDrill::Movement){
+        int i=0;
+        for(const auto& gate:game.range.Gates()) {
+            const bool checked=i<game.range.Stats().gatesCleared;
+            const Color tint=checked?kBlue:i==game.range.Stats().gatesCleared?kGold:Color{92,100,92,255};
+            DrawCircle3D({gate.center.x,.055f,gate.center.z},gate.radius,{1,0,0},90,tint);
+            if(!gate.needsVault)
+                DrawCube({gate.center.x,.02f,gate.center.z},.5f,.024f,.5f,tint);
+            ++i;
+        }
+    }
+    gImportedAssets.DrawFitted("gantry",{6,-.14f,h+1},{19,11,5},0,{158,171,154,255});
+}
+
+void DrawLandmarks(const f::MapPreset& map,const Camera3D* camera,float aspect) {
+    for(const auto& l:map.landmarks){
+        const auto p=V(l.position),span=V(l.extent);
+        if(camera&&!InView(*camera,Vector3Add(p,{0,span.y*.5f,0}),Vector3Length(span),aspect))continue;
+        const char* key="water-tower";
+        switch(l.kind){
+            case f::LandmarkKind::RidgeOutpost:key="granite-hall";break;
+            case f::LandmarkKind::QuarryMarker:key="water-tower";break;
+            case f::LandmarkKind::HarborSignal:key="water-tower";break;
+            case f::LandmarkKind::DryDockHoist:key="factory-crane";break;
+            case f::LandmarkKind::RailGantry:key="gantry";break;
+            case f::LandmarkKind::FreightTower:key="water-tower";break;
+        }
+        gImportedAssets.DrawFitted(key,p,span,l.yawDegrees,{217,216,198,255});
+    }
+}
+
 void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* camera=nullptr,
                double clock=0,bool seaAlreadyDrawn=false) {
+    if(game.config.training){DrawRange(game);return;}
     const auto budget = f::BudgetFor(detail);
     const bool coast = game.map.hasWater;
     const bool rail = game.map.railYard;
     const float half = game.map.halfSize;
-    if (!rail && !gAtmosphere.DrawGround(coast?flart::Surface::Concrete:flart::Surface::Grass,
+    const bool surface=gTerrain.Draw(game.map,*game.ground,gSun,gCurrentWeather.rain);
+    if(!surface&&!rail&&!gAtmosphere.DrawGround(coast?flart::Surface::Concrete:flart::Surface::Grass,
                                          {0,-.14f,0},{half*2,half*2},coast?6.0f:7.0f))
         DrawPlane({0,-.14f,0},{half*2,half*2},coast?Color{162,158,126,255}:Color{106,143,101,255});
     if (coast) {
@@ -765,7 +516,7 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
             if(n!=0) DrawCube({0,-.039f,n*5.2f},0.15f,.004f,2.1f,kGold);
         }
     } else if (rail) {
-        DrawRailYardGround(half, detail);
+        DrawRailYardGround(half,detail,surface);
     } else {
         DrawGraniteDressing(half,detail);
         DrawRoad(half);
@@ -773,11 +524,12 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
             const float x = std::sin(n*24.7f)*half*0.90f;
             const float z = std::cos(n*17.3f)*half*0.90f;
             if (std::fabs(x) < 7.0f || std::fabs(z) < 6.0f) continue;
-            gAtmosphere.DrawGround(flart::Surface::Grass,{x,-.085f,z},{3.2f,2.7f},7.0f,
+            gAtmosphere.DrawGround(flart::Surface::Grass,{x,game.WorldFloor(x,z)-.078f,z},{3.2f,2.7f},7.0f,
                                    n%2==0?Color{211,225,199,147}:Color{236,248,225,132});
         }
     }
     const float aspect=float(GetScreenWidth())/std::max(1,GetScreenHeight());
+    DrawLandmarks(game.map,camera,aspect);
     for (const auto& obstacle:game.sim.Obstacles()) {
         if (camera && !InView(*camera,V(obstacle.center),f::Length(obstacle.size)*.55f,aspect)) continue;
         DrawArenaCover(obstacle,coast,rail,budget.buildingTrim);
@@ -792,23 +544,24 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
         }
         if (rail ? (std::fabs(x) < half*.80f && std::fabs(z) < half*.83f)
                  : (std::fabs(x) < 15.0f && std::fabs(z) < 15.0f)) continue;
-        const f::Vec3 pos{x, 0, z};
-        if (PointBlocked(pos,game.map.obstacles) ||
-            (camera && !InView(*camera,{x,2.4f,z},4.0f,aspect))) continue;
+        const float y=game.WorldFloor(x,z);
+        const f::Vec3 pos{x, y, z};
+        if (PointBlocked(pos,game.sim.Obstacles()) ||
+            (camera && !InView(*camera,{x,y+2.4f,z},4.0f,aspect))) continue;
         if (rail) {
             const float scale = .54f+(i%5)*.11f;
-            DrawCylinder({x,0,z},.12f,.18f,1.9f*scale,7,{102,85,66,255});
-            DrawCylinder({x,1.0f*scale,z},.03f,1.44f*scale,2.1f*scale,8,{78,102,83,255});
-            DrawCylinder({x,1.92f*scale,z},.02f,1.10f*scale,2.15f*scale,8,{92,115,91,255});
-            DrawCylinder({x,2.76f*scale,z},.02f,.76f*scale,2.16f*scale,8,{111,132,103,255});
+            DrawCylinder({x,y,z},.12f,.18f,1.9f*scale,7,{102,85,66,255});
+            DrawCylinder({x,y+1.0f*scale,z},.03f,1.44f*scale,2.1f*scale,8,{78,102,83,255});
+            DrawCylinder({x,y+1.92f*scale,z},.02f,1.10f*scale,2.15f*scale,8,{92,115,91,255});
+            DrawCylinder({x,y+2.76f*scale,z},.02f,.76f*scale,2.16f*scale,8,{111,132,103,255});
             continue;
         }
         if (!coast &&
-            gImportedAssets.Draw(i%2==0?"granite-tree":"granite-tree-tall",{x,0,z},i*43.0f,
+            gImportedAssets.Draw(i%2==0?"granite-tree":"granite-tree-tall",{x,y,z},i*43.0f,
                                  4.2f+(i%5)*.5f,{180,196,156,255},
                                  f::PresetIndex(detail)>=2 ? 1.4f*std::sin(float(clock)*1.38f+i*.65f) : 0)) continue;
         if (!gImportedAssets.Draw((i%4==0?"tree_cone":i%4==1?"tree_default":i%4==2?"tree_oak":"tree_detailed"), {x,0,z}, i*43.0f, 4.2f+(i%5)*0.5f, WHITE))
-            DrawPineTree({x, 0, z}, 0.70f+(i%5)*0.12f);
+            DrawPineTree({x,y,z}, 0.70f+(i%5)*0.12f);
     }
     if (!rail && !coast && detail != f::SceneDetail::Low) {
         for (unsigned i=0; i<budget.scenerySamples/3; ++i) {
@@ -826,15 +579,15 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
         // Preserve the detailed surface instead of tinting an entire solid disc.
         for(int edge=0;edge<40;++edge) {
             const float a=edge*2.0f*PI/40,b=(edge+.72f)*2.0f*PI/40;
-            DrawLine3D({flag.position.x+std::cos(a)*flag.radius,.015f,flag.position.z+std::sin(a)*flag.radius},
-                       {flag.position.x+std::cos(b)*flag.radius,.015f,flag.position.z+std::sin(b)*flag.radius},
+            DrawLine3D({flag.position.x+std::cos(a)*flag.radius,game.WorldFloor(flag.position.x+std::cos(a)*flag.radius,flag.position.z+std::sin(a)*flag.radius)+.015f,flag.position.z+std::sin(a)*flag.radius},
+                       {flag.position.x+std::cos(b)*flag.radius,game.WorldFloor(flag.position.x+std::cos(b)*flag.radius,flag.position.z+std::sin(b)*flag.radius)+.015f,flag.position.z+std::sin(b)*flag.radius},
                        Fade(color,.55f));
         }
-        DrawCylinder({flag.position.x, 1.85f, flag.position.z}, 0.07f, 0.08f,
+        DrawCylinder({flag.position.x, flag.position.y+1.85f, flag.position.z}, 0.07f, 0.08f,
                      3.7f, 8, {213, 222, 224, 255});
         const float x = flag.position.x, z = flag.position.z;
-        DrawTriangle3D({x, 3.65f, z}, {x+1.5f, 3.15f, z}, {x, 2.78f, z}, color);
-        DrawSphere({x, 3.73f, z}, 0.15f, {239, 228, 172, 255});
+        DrawTriangle3D({x,flag.position.y+3.65f,z},{x+1.5f,flag.position.y+3.15f,z},{x,flag.position.y+2.78f,z},color);
+        DrawSphere({x, flag.position.y+3.73f, z}, 0.15f, {239, 228, 172, 255});
     }
 }
 
@@ -893,7 +646,7 @@ bool DrawImportedSoldier(const f::BotState& bot,double time,const TroopMotion& m
     else if (motion.speed>.35f) { pose="walk"; frame=int(motion.gait*2.0f)%6; }
     const char* key=TextFormat("%s-%s-%d",bot.team==f::Team::Blue?"blue":"red",pose,frame);
     rlPushMatrix();
-    rlTranslatef(bot.position.x,0,bot.position.z);
+    rlTranslatef(bot.position.x,bot.position.y,bot.position.z);
     rlRotatef(motion.yaw,0,1,0);
     const bool drawn = gImportedAssets.DrawNative(key,{0,0,0});
     rlPopMatrix();
@@ -902,6 +655,7 @@ bool DrawImportedSoldier(const f::BotState& bot,double time,const TroopMotion& m
 
 void DrawSoldier(const f::BotState& bot, double time) {
     if (bot.health <= 0) return;
+    rlPushMatrix();rlTranslatef(0,bot.position.y,0);
     const float x = bot.position.x, z = bot.position.z;
     const Color cloth = TeamColor(bot.team);
     const Color armor = Tint(cloth, 0.63f);
@@ -944,6 +698,7 @@ void DrawSoldier(const f::BotState& bot, double time) {
     DrawCube({x+0.14f,1.05f,z+0.45f},0.13f,0.28f,0.18f,seam);
     DrawCube({x+0.14f,1.34f,z+0.52f},0.07f,0.12f,0.14f,{145,151,139,255});
     DrawCube({x+0.14f,1.20f,z+0.05f},0.16f,0.18f,0.35f,seam);
+    rlPopMatrix();
 }
 
 
@@ -1006,6 +761,13 @@ void DrawVehicle(const f::VehicleState& vehicle, double time) {
     rlPushMatrix();
     rlTranslatef(vehicle.position.x, vehicle.position.y, vehicle.position.z);
     rlRotatef(vehicle.yaw*RAD2DEG, 0, 1, 0);
+    const char* art[]={"jeep","apc","tank","helicopter","plane","boat"};
+    const int artId=static_cast<int>(vehicle.type);
+    if(artId>=0&&artId<6) {
+        const Color artTint=vehicle.team==f::Team::Blue?Color{211,229,231,255}:Color{232,208,186,255};
+        if(gImportedAssets.DrawNative(art[artId],{0,0,0},artTint)) {rlPopMatrix();return;}
+    }
+
     switch (vehicle.type) {
         case f::VehicleType::Jeep:
             DrawCube({0, 0.76f, 0}, 1.9f, 0.62f, 3.25f, Tint(team, 0.78f));
@@ -1153,10 +915,16 @@ const char* OpticLabel(f::Optic optic) {
 }
 
 int WeaponTab(int id) {
-    constexpr int ends[]={7,15,21,25,30,33,37};
-    for(int i=0;i<7;++i)if(id<ends[i])return i;
+    if(id<7)return 0;
+    switch(f::ClassOf(static_cast<f::WeaponId>(id))){
+        case f::WeaponClass::Assault:return 1;case f::WeaponClass::Submachine:return 2;
+        case f::WeaponClass::Support:return 3;case f::WeaponClass::Precision:return 4;
+        case f::WeaponClass::Shotgun:return 5;case f::WeaponClass::Sidearm:return 6;
+        case f::WeaponClass::Launcher:return 7;
+    }
     return 0;
 }
+
 int AttachmentCount(const f::WeaponOptions& k) {
     return int(k.optic!=f::Optic::Iron)+int(k.quiet)+int(k.grip)+int(k.largeMag);
 }
@@ -1292,7 +1060,7 @@ void DrawFirstPersonWeapon(const GameSession& game,const Camera3D& camera,float 
     for(int i=0;i<3;++i)
         DrawCapsule({-.047f+i*.022f,-.073f-reload,.205f},{-.047f+i*.022f,-.019f-reload,.211f},
                     .0115f,5,2,{48,56,60,255});
-    if(id!=6) DrawCube({.04f,.052f,-.062f-pose.action*.045f},.054f,.017f,.098f,{89,102,107,255});
+    if(f::ClassOf(static_cast<f::WeaponId>(id))!=f::WeaponClass::Launcher) DrawCube({.04f,.052f,-.062f-pose.action*.045f},.054f,.017f,.098f,{89,102,107,255});
     if(muzzleFlash && !kit.quiet)
         DrawSphereEx({0,0,size*.53f},.071f,7,4,{255,216,139,220});
     rlPopMatrix();
@@ -1305,7 +1073,7 @@ void DrawMinimap(const GameSession& game,Rectangle area,float opacity) {
     DrawRectangle(x,y,size,size,color({23,31,37,240}));
     const auto px=[&](float v){return x+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
     const auto py=[&](float v){return y+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
-    for (const auto& ob:game.map.obstacles) {
+    for (const auto& ob:game.sim.Obstacles()) {
         const float bw=ob.size.x/(2*game.map.halfSize)*size,bh=ob.size.z/(2*game.map.halfSize)*size;
         DrawRectangleRec({px(ob.center.x)-bw*.5f,py(ob.center.z)-bh*.5f,bw,bh},color({62,72,78,255}));
     }
@@ -1320,7 +1088,7 @@ void DrawMinimap(const GameSession& game,Rectangle area,float opacity) {
 void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
     for (const auto& flag : game.match.Points()) {
         const Vector2 location = GetWorldToScreen(
-            {flag.position.x, 4.35f, flag.position.z}, camera);
+            {flag.position.x, flag.position.y+4.35f, flag.position.z}, camera);
         if (location.y < 50 || location.y > h-150 || location.x < 20 ||
             location.x > GetScreenWidth()-20) continue;
         const int size = 15;
@@ -1330,6 +1098,41 @@ void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
         Text(flag.name.c_str(), static_cast<int>(location.x-width*0.5f),
                  static_cast<int>(location.y-1), size, OwnerColor(flag.owner));
     }
+}
+
+const char* ModeName(f::MatchMode mode) {
+    switch(mode){case f::MatchMode::Hardpoint:return "HARDPOINT";case f::MatchMode::Skirmish:return "SKIRMISH";
+                 default:return "CONQUEST";}
+}
+int TeamScore(const f::MatchState& match,int team) {
+    switch(match.Mode()){
+        case f::MatchMode::Hardpoint:return team==0?match.BlueZone():match.RedZone();
+        case f::MatchMode::Skirmish:return team==0?match.BlueFrags():match.RedFrags();
+        default:return team==0?match.BlueTickets():match.RedTickets();
+    }
+}
+const char* DrillName(f::TrainingDrill drill) {
+    switch(drill){case f::TrainingDrill::Timed:return "TIMED TARGETS";case f::TrainingDrill::Movement:return "TRAVERSAL COURSE";
+                  default:return "FREE PRACTICE";}
+}
+void DrawRangeHud(const GameSession& game,int w,int h) {
+    const auto& result=game.range.Stats();
+    const float sc=std::min(w/1280.f,h/720.f);
+    DrawRectangle(w/2-int(230*sc),int(113*sc),int(460*sc),int(65*sc),{13,22,25,229});
+    flui::Center(DrillName(game.range.Drill()),w/2,int(119*sc),int(16*sc),flui::Steel,true);
+    const bool run=game.range.Drill()==f::TrainingDrill::Movement;
+    const auto score=run?TextFormat("CHECKPOINTS %d / %d",result.gatesCleared,f::TrainingRange::GateCount):
+        TextFormat("SCORE %d  ·  HITS %d/%d  ·  ACCURACY %.0f%%",result.score,result.hits,result.shots,result.Accuracy()*100);
+    flui::Center(score,w/2,int(143*sc),int(18*sc),kWhite,true);
+    if(game.range.Drill()!=f::TrainingDrill::Free){
+        if(result.complete)flui::Center("DRILL COMPLETE   /   F8 RESTART",w/2,int(184*sc),int(15*sc),flui::Steel);
+        else flui::Center(TextFormat("%.1f s",result.timeRemaining),w/2,int(184*sc),int(17*sc),kWhite);
+    }
+    const auto help="F5 FREE   /   F6 TIMED   /   F7 TRAVERSAL   /   F8 RESTART";
+    const int yy=h-int(42*sc);
+    const int width=flui::Width(help,int(13*sc))+28;
+    DrawRectangle(w/2-width/2,yy-5,width,int(25*sc),{13,20,23,224});
+    flui::Center(help,w/2,yy,int(13*sc),kWhite);
 }
 
 void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud,
@@ -1353,23 +1156,28 @@ void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud
     frame.ammo=player.ammo;frame.reserve=player.reserve;
     frame.automatic=weapon.automatic&&!single;
     frame.fireMode=frame.automatic?"AUTO":"SEMI";
-    frame.blueScore=battle?game.match.BlueTickets():game.match.BlueFrags();
-    frame.redScore=battle?game.match.RedTickets():game.match.RedFrags();
-    frame.scoreLabel=battle?"TICKETS":"KILLS";
+    frame.blueScore=game.config.training?0:TeamScore(game.match,0);frame.redScore=game.config.training?0:TeamScore(game.match,1);
+    frame.scoreLabel=game.config.training?"RANGE":battle?"TICKETS":game.match.Mode()==f::MatchMode::Hardpoint?"ZONE":"KILLS";
+    frame.movementStatus=move.vaulting?"MANTLING":move.sliding?"SLIDING":move.tactical?"TACTICAL SPRINT":
+                         move.sprinting?"SPRINTING":!move.grounded?"AIRBORNE":move.prone?"PRONE":
+                         move.crouched?"CROUCHED":nullptr;
+    if(const int p=game.match.ActiveHardpoint();p>=0)
+        frame.objectiveStatus=TextFormat("%s  /  %.0fs",game.match.Points()[p].name.c_str(),game.match.HardpointRemaining());
     frame.mapName=game.map.name.c_str();frame.weaponName=weapon.name;frame.equipment=equip.c_str();
     hud.Draw(frame,settings);
     if (!ui.hudVisible) return;
     DrawMinimap(game,hud.MinimapRect(frame,settings),ui.hudOpacity);
     const auto& points=game.match.Points();
-    if(!points.empty()) {
+    if(!points.empty()&&game.match.Mode()!=f::MatchMode::Skirmish) {
         const float sc=std::min(w/1280.f,h/720.f)*ui.hudScale;
-        const float x=w*.5f-(points.size()*22.f-3.f)*sc*.5f, y=(ui.compass?80:45)*sc;
+        const float x=w*.5f-(points.size()*22.f-3.f)*sc*.5f;
+        const float y=(ui.compass?97.f:58.f)*sc+(game.match.Mode()==f::MatchMode::Hardpoint?35*sc:0);
         for(size_t i=0;i<points.size();++i) {
             const auto& p=points[i];
             const float dx=x+22.f*sc*i;
             const int fs=std::max(9,int(11*sc));
             DrawRectangleRec({dx,y,19*sc,17*sc},Fade({22,28,33,240},ui.hudOpacity));
-            const Color tint=Fade(p.contested?kGold:OwnerColor(p.owner),ui.hudOpacity);
+            const Color tint=Fade(p.contested||int(i)==game.match.ActiveHardpoint()?kGold:OwnerColor(p.owner),ui.hudOpacity);
             char key[]={char('A'+i),0};
             flui::Center(key,int(dx+9.5f*sc),int(y+1*sc),fs,tint,true);
             DrawRectangleRec({dx,y+16*sc,19*sc,std::max(1.f,sc)},tint);
@@ -1390,12 +1198,13 @@ void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud
         SmallLabel("SHIFT sprint  /  LEFT ALT tactical sprint",42,116,17,kWhite);
         SmallLabel("CTRL crouch  /  Z prone  /  X sprint-slide  /  SPACE vault",42,142,15,kWhite);
         SmallLabel("B fire mode  /  I inspect  /  R reload  /  TAB scoreboard",42,168,15,kWhite);
-        SmallLabel("F1 help  /  ESC pause  /  E vehicle",42,194,16,kWhite);
+        SmallLabel(game.config.training?"L change loadout  /  ESC pause":"F1 help  /  ESC pause  /  E vehicle",42,194,16,kWhite);
     }
     if (nearbyVehicle>=0&&game.mounted<0)
         Text(TextFormat("E  ENTER %s",f::GetVehicleSpec(game.vehicles[nearbyVehicle].type).name),
                  w/2-135,h-104,17,kWhite);
 
+    if(game.config.training)DrawRangeHud(game,w,h);
     if (game.config.timeLimit>0&&!game.demoTimeline.CombatReady())
         Text(TextFormat("PRACTICE  %ds",int(std::ceil(game.demoTimeline.PracticeRemaining()))),w/2-83,int(126*std::max(1.f,ui.hudScale)),18,kGold);
 
@@ -1408,28 +1217,28 @@ void DrawScoreboard(const GameSession& game, int w, int h) {
     Text("Scoreboard",x+24,y+43,36);
     int alive[]={game.sim.Player().health>0?1:0,0};
     for (const auto& bot:game.sim.Bots()) if(bot.health>0) ++alive[bot.team==f::Team::Blue?0:1];
-    const bool battle=game.match.Mode()==f::MatchMode::Battle;
     for(int team=0;team<2;++team) {
         const int col=x+26+team*342;
         const Color color=team==0?kBlue:kRed;
         flui::Rect({float(col),float(y+105),326,82},{34,45,54,255});
         Text(team==0?"Blue team":"Red team",col+15,y+115,19,color);
         Text(TextFormat("%d active",alive[team]),col+15,y+146,15,kMuted);
-        const int total=battle?(team==0?game.match.BlueTickets():game.match.RedTickets()):
-                                (team==0?game.match.BlueFrags():game.match.RedFrags());
+        const int total=TeamScore(game.match,team);
         Text(TextFormat("%d",total),col+243,y+127,30,color);
     }
     const auto& personal=game.sim.Score();
     Text(TextFormat("YOU    %d eliminations    /    %d deaths",personal.playerKills,personal.playerDeaths),x+27,y+210,17);
     Text("OBJECTIVE",x+27,y+258,14,flui::Steel,true);
     Text("STATUS",x+532,y+258,14,flui::Steel,true);
-    int line=y+285;
+    int line=y+273;
+    int i=0;
     for(const auto& point:game.match.Points()) {
         flui::Rule(x+27,line,665);
         Text(point.name.c_str(),x+29,line+6,16);
-        Text(point.contested?"Contested":point.owner==0?"Blue controlled":point.owner==1?"Red controlled":"Neutral",
-             x+532,line+6,15,point.contested?kGold:OwnerColor(point.owner));
-        line+=32;
+        const bool active=i++==game.match.ActiveHardpoint();
+        Text(point.contested?"Contested":active?"ACTIVE":point.owner==0?"Blue controlled":point.owner==1?"Red controlled":"Neutral",
+             x+532,line+5,15,point.contested||active?kGold:OwnerColor(point.owner));
+        line+=26;
     }
 }
 
@@ -1450,7 +1259,7 @@ namespace {
 void PrepareReflectedScene(const GameSession& game,const Camera3D& camera,int w,int h,double clock,int preset=3) {
     if (!gWater.Begin(w,h,camera,kSeaHeight,preset>=3?.50f:.36f)) return;
     ClearBackground({127,162,165,255});
-    gAtmosphere.DrawSky(gWater.Width(),gWater.Height(),flart::Biome::Tidal,gWater.Camera(),clock,true);
+    gAtmosphere.DrawSky(gWater.Width(),gWater.Height(),flart::Biome::Tidal,gWater.Camera(),clock,true,&gCurrentWeather);
     gWater.BeginScene();
     const float half=game.map.halfSize;
     DrawCoastDressing(half,f::SceneDetail::Medium,clock,true);
@@ -1498,7 +1307,7 @@ void PrepareSunMap(const GameSession& game,const Camera3D& camera,int preset,
             if (PointBlocked({x,0,z},map.obstacles) ||
                 Vector3DistanceSqr({x,2,z},focus)>57.0f*57.0f) continue;
             if (!map.railYard)
-                gImportedAssets.Draw(i%2==0?"granite-tree":"granite-tree-tall",{x,0,z},i*43.0f,
+                gImportedAssets.Draw(i%2==0?"granite-tree":"granite-tree-tall",{x,game.WorldFloor(x,z),z},i*43.0f,
                     4.2f+(i%5)*.5f,WHITE,1.4f*std::sin(float(clock)*1.38f+i*.65f));
             else DrawCylinder({x,.5f,z},.05f,1.08f,3.8f,6,WHITE);
         }
@@ -1513,8 +1322,8 @@ void PrepareSunMap(const GameSession& game,const Camera3D& camera,int preset,
         if (preset==3 && i<motion.size() && Vector3DistanceSqr(p,camera.position)<19.0f*19.0f)
             DrawImportedSoldier(bot,clock,motion[i]);
         else {
-            DrawCapsule({p.x,.35f,p.z},{p.x,1.51f,p.z},.23f,4,2,WHITE);
-            DrawSphereEx({p.x,1.75f,p.z},.26f,5,4,WHITE);
+            DrawCapsule({p.x,p.y+.35f,p.z},{p.x,p.y+1.51f,p.z},.23f,4,2,WHITE);
+            DrawSphereEx({p.x,p.y+1.75f,p.z},.26f,5,4,WHITE);
         }
     }
     gSun.EndShadowMap();
@@ -1522,9 +1331,14 @@ void PrepareSunMap(const GameSession& game,const Camera3D& camera,int preset,
 
 } // namespace
 
-int main() {
-    SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
-    InitWindow(1600, 900, "FieldLite - Crosswind");
+int main(int argc,char** argv) {
+    const bool benchmarking=argc>=2&&std::string(argv[1])=="--benchmark";
+    const int benchMap=argc>=3?std::clamp(std::atoi(argv[2]),0,2):0;
+    const int benchPreset=argc>=4?std::clamp(std::atoi(argv[3]),0,3):1;
+    const int benchFrames=argc>=5?std::clamp(std::atoi(argv[4]),60,2000):320;
+    std::vector<float> sampleMs; int frameCounter=0;
+    SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+    InitWindow(benchmarking?1280:1600,benchmarking?720:900,"FieldLite 2.0 - Vanguard");
     if (!IsWindowReady()) {
         const char* error = "FieldLite cannot create an OpenGL window. Update the graphics driver.";
         std::fprintf(stderr, "%s\n", error);
@@ -1542,7 +1356,7 @@ int main() {
     GameCasings casings;
     float dustTick=0;
     SetWindowMinSize(1280, 720);
-    SetTargetFPS(60);
+    SetTargetFPS(benchmarking?0:60);
     SetExitKey(KEY_NULL);
 
     Screen screen = Screen::Title;
@@ -1552,6 +1366,8 @@ int main() {
     bool showHelp = false;
     int mapIndex = 1;
     int botsPerTeam = 12;
+    int weatherChoice=0;
+    bool nightStart=false;
     int weaponIndex = 0;
     int spawnFlag = -1;
     int compareWeapon=-1;
@@ -1565,6 +1381,7 @@ int main() {
     };
     flui::KitBank savedKit=flui::LoadKits();
     flui::Career career=flui::LoadCareer();
+    int lastXp=0;bool recordedDrill=false;
     Screen shownScreen=Screen::Loading;
     float screenAge=0;
     bool mapOnly=false;
@@ -1593,7 +1410,7 @@ int main() {
     int armorTab=0;
     f::WeaponOptions options{};
     std::array<bool,f::kGameWeaponCount> singleMode{};
-    unsigned seenCombat=0;
+    unsigned seenCombat=0,seenShots=0,seenBlast=0,seenCover=0;
     float lastHealth=100,damagePulse=0;
     bool lastMounted=false,wasAlive=true;
     int previousWeapon=-1;
@@ -1622,7 +1439,8 @@ int main() {
         dustTick=0;
         yaw=pitch=tracerTime=hitmarkerTime=0;
         locomotion.Reset(); move={}; viewMotion.Reset(); viewPose={};
-        combatHud.Reset(); seenCombat=0; lastHealth=100; damagePulse=0;
+        combatHud.Reset(); seenCombat=0;seenShots=seenBlast=seenCover=0;lastHealth=100; damagePulse=0;
+        audio.Reset();recordedDrill=false;lastXp=0;
         prone=false; wasAlive=true; lastMounted=false; previousWeapon=-1;
 
         camera.fovy = static_cast<float>(fieldOfView);
@@ -1633,12 +1451,19 @@ int main() {
         screen = Screen::Playing;
     };
 
+    if(benchmarking) {
+        RoundConfig test;test.mapIndex=benchMap;test.botCount=12;
+        test.weather=int(flart::WeatherPreset::Overcast);test.startHour=14;
+        sceneDetail=f::PresetFromIndex(benchPreset);newSession(test);
+        session->Deploy(-1,0);enterPlaying();
+        sampleMs.reserve(benchFrames);
+    }
     while (running && !WindowShouldClose()) {
         const int w = GetScreenWidth(), h = GetScreenHeight();
         flui::SetupCanvas(w,h);
         flui::scale*=std::clamp(graphics.uiScale,.90f,1.10f);
         flui::margin=(w-1280*flui::scale)*.5f;
-        const float dt = std::clamp(GetFrameTime(), 0.0f, 0.05f);
+        const float dt=std::clamp(GetFrameTime(),0.f,.12f);
         const bool playing = screen == Screen::Playing;
         bool viewFired=false;
         Vector2 lookForView{};
@@ -1654,13 +1479,28 @@ int main() {
             cursorDisabled = playing;
         }
 
+        if(screen==Screen::Playing&&session&&session->config.training) {
+            int request=-1;
+            if(IsKeyPressed(KEY_F5))request=0;
+            if(IsKeyPressed(KEY_F6))request=1;
+            if(IsKeyPressed(KEY_F7))request=2;
+            if(IsKeyPressed(KEY_F8))request=int(session->range.Drill());
+            if(request>=0){
+                const auto config=session->config;
+                const int equipped=session->sim.Player().weaponIndex;
+                newSession(config);session->range.Start(static_cast<f::TrainingDrill>(request));
+                session->Deploy(-1,equipped);session->sim.EquipOptions(savedKit[equipped]);
+                enterPlaying();
+            }
+        }
         if (screen == Screen::Playing && session) {
             const bool primaryDown = primaryFire.Sample(IsMouseButtonDown(MOUSE_BUTTON_LEFT));
             auto& game = *session;
+            game.RefreshVehicleTargets();
             if (IsKeyPressed(KEY_ESCAPE)) screen = Screen::Paused;
             game.sim.SetPlayerBodyEnabled(game.mounted<0);
             if (IsKeyPressed(KEY_F1)) showHelp = !showHelp;
-            if (IsKeyPressed(KEY_L) && game.sim.Player().health <= 0) {
+            if (IsKeyPressed(KEY_L) && (game.config.training||game.sim.Player().health <= 0)) {
                 weaponIndex=game.sim.Player().weaponIndex;
                 options=game.sim.OptionsFor(weaponIndex);
                 armorTab=0;
@@ -1679,7 +1519,7 @@ int main() {
                 const float sensitivity = mouseSensitivity*.00038f*
                     (1.f-move.aimBlend*(1.f-graphics.adsSensitivity));
                 lookForView={-mouse.x*sensitivity*RAD2DEG,-mouse.y*sensitivity*RAD2DEG};
-                yaw = f::YawAfterMouse(yaw, mouse.x, sensitivity);
+                yaw = benchmarking?std::fmod(yaw+dt*.43f,2.f*PI):f::YawAfterMouse(yaw,mouse.x,sensitivity);
                 pitch = std::clamp(pitch-mouse.y*sensitivity, -1.40f, 1.40f);
 
                 if (game.mounted >= 0) {
@@ -1693,25 +1533,19 @@ int main() {
                     if (IsKeyDown(KEY_LEFT_CONTROL)) input.lift -= 1.0f;
                     input.pitch = input.lift;
                     input.brake = IsKeyDown(KEY_LEFT_SHIFT);
-                    const f::Vec3 previous = vehicle.position;
-                    const float previousAltitude = vehicle.altitude;
-                    f::StepVehicle(vehicle, input, dt);
-                    const bool outside = std::fabs(vehicle.position.x) > game.map.halfSize-2.3f ||
-                                         std::fabs(vehicle.position.z) > game.map.halfSize-2.3f;
-                    const bool building = vehicle.altitude < 5.0f &&
-                                          PointBlocked(vehicle.position, game.map.obstacles, 1.7f);
-                    if (outside || building) {
-                        vehicle.position = previous;
-                        vehicle.altitude = previousAltitude;
-                        vehicle.speed *= 0.16f;
-                    }
-                    game.sim.SetPlayerPosition({vehicle.position.x, 1.65f+vehicle.altitude,
-                                                vehicle.position.z});
+                    game.Drive(static_cast<size_t>(game.mounted),input,dt);
+                    game.sim.SetPlayerPosition(f::Add(vehicle.position,{0,1.65f,0}));
                     if (IsKeyPressed(KEY_E)) {
                         vehicle.occupied = false;
                         const f::Vec3 offset{std::cos(vehicle.yaw)*3.6f, 1.65f,
                                              -std::sin(vehicle.yaw)*3.6f};
-                        game.sim.SetPlayerPosition(f::Add(vehicle.position, offset));
+                        auto leave=f::Add(vehicle.position,offset);
+                        leave.y=game.WorldFloor(leave.x,leave.z)+1.65f;
+                        if(!game.sim.CanOccupy(leave.x,leave.z)){
+                            leave=f::Subtract(vehicle.position,{offset.x,0,offset.z});
+                            leave.y=game.WorldFloor(leave.x,leave.z)+1.65f;
+                        }
+                        game.sim.SetPlayerPosition(leave);
                         game.mounted = -1;
                     }
                     if (game.mounted >= 0 && game.demoTimeline.CombatReady() &&
@@ -1726,8 +1560,7 @@ int main() {
                         const f::ShotResult shot = game.sim.FireVehicleWeapon(
                             origin, direction, spec.weaponDamage, blast, f::Team::Blue);
                         if (shot.fired) {
-                            if (blast <= 0.0f) game.DamageVehicleRay(origin, direction,
-                                spec.weaponDamage, f::Team::Blue);
+
                             vehicle.gunCooldown = vehicle.type == f::VehicleType::Tank ? 1.8f :
                                 vehicle.type == f::VehicleType::APC ? 0.33f : 0.18f;
                             AddShotLook(vfx,game,shot,origin,direction,blast>0.0f);
@@ -1751,14 +1584,23 @@ int main() {
                     input.slide=IsKeyDown(KEY_X);
                     input.jumpPressed=IsKeyPressed(KEY_SPACE);
                     input.aiming=IsMouseButtonDown(MOUSE_BUTTON_RIGHT);
-                    move=locomotion.Step(dt,input,game.sim.Player().position,game.sim.Obstacles(),game.map.halfSize);
-                    if (move.overridesPosition) game.sim.SetPlayerPosition(move.vaultPosition);
-                    else {
-                        game.sim.MovePlayer(move.displacement);
-                        auto p=game.sim.Player().position;
-                        p.y=1.65f+move.eyeOffset;
-                        game.sim.SetPlayerPosition(p);
+                    const auto floor=[&](float x,float z){return game.WorldFloor(x,z);};
+                    float left=dt,impact=0;
+                    while(left>.0001f) {
+                        const float step=std::min(left,1.f/60.f);
+                        move=locomotion.Step(step,input,game.sim.Player().position,game.sim.Obstacles(),game.map.halfSize,floor);
+                        if(move.overridesPosition)game.sim.SetPlayerPosition(move.vaultPosition);
+                        else {
+                            const auto prior=game.sim.Player().position;
+                            game.sim.MovePlayer(move.displacement);
+                            locomotion.ResolveDisplacement(move.displacement,f::Subtract(game.sim.Player().position,prior));
+                            game.sim.SetPlayerElevation(move.eyeOffset);
+                        }
+                        impact=std::max(impact,move.landingImpact);
+                        input.jumpPressed=false;
+                        left-=step;
                     }
+                    move.landingImpact=impact;
                     if (IsKeyPressed(KEY_R)) game.sim.ReloadPlayer();
                     if (IsKeyPressed(KEY_H)) game.sim.ClearSquadOrders();
                     if (IsKeyPressed(KEY_Q)) {
@@ -1768,27 +1610,25 @@ int main() {
                         };
                         f::Vec3 command = game.ClosestObjective(f::Team::Blue);
                         if (direction.y < -0.01f) {
-                            const float groundDistance = -game.sim.Player().position.y/direction.y;
-                            if (groundDistance > 0 && groundDistance < 100.0f) {
-                                command = f::Add(game.sim.Player().position,
-                                                 f::Scale(direction, groundDistance));
-                                command.x = std::clamp(command.x,
-                                                       -game.map.halfSize+1, game.map.halfSize-1);
-                                command.z = std::clamp(command.z,
-                                                       -game.map.halfSize+1, game.map.halfSize-1);
+                            const auto eye=game.sim.Player().position;
+                            const auto contact=game.sim.TraceWorld(eye,direction,135.f);
+                            if(f::Length(f::Subtract(contact,eye))<134.9f){
+                                command=contact;
+                                command.x=std::clamp(command.x,-game.map.halfSize+1,game.map.halfSize-1);
+                                command.z=std::clamp(command.z,-game.map.halfSize+1,game.map.halfSize-1);
                             }
                         }
                         game.lastSquadCount = game.sim.CommandSquad(command);
                         game.squadMessageTimer = 2.7f;
                     }
                     for (int i = 0; i < 7; ++i) {
-                        if (IsKeyPressed(KEY_ONE+i)) game.sim.SelectWeapon(i);
+                        if (IsKeyPressed(KEY_ONE+i)) {game.sim.SelectWeapon(i);game.sim.EquipOptions(savedKit[i]);}
                     }
                     const float wheel = GetMouseWheelMove();
                     if (std::fabs(wheel) > 0.01f) {
                         int next = game.sim.Player().weaponIndex+(wheel < 0 ? 1 : -1);
                         next=(next+f::WeaponCount())%f::WeaponCount();
-                        game.sim.SelectWeapon(next);
+                        game.sim.SelectWeapon(next);game.sim.EquipOptions(savedKit[next]);
                     }
                     if (IsKeyPressed(KEY_E)) {
                         const int nearest = NearestEnterableVehicle(game);
@@ -1811,12 +1651,11 @@ int main() {
                         const f::Vec3 origin = game.sim.Player().position;
                         const f::ShotResult shot = game.sim.FirePlayer(origin,direction,move.aiming);
                         if (shot.fired) {
-                            if (weapon.projectileSpeed <= 0.0f)
-                                game.DamageVehicleRay(origin, direction,
-                                                      weapon.damage, f::Team::Blue);
+
                             viewFired=true;
-                            audio.Play(equipped,game.sim.Player().options.quiet);
-                            if(equipped!=6) casings.Spawn(V(origin),V(f::HorizontalRight(yaw)),V(direction));
+                            if(game.config.training&&game.range.RegisterShot(origin,shot,weapon.projectileSpeed>0)>=0)
+                                hitmarkerTime=.20f;
+                            if(weapon.projectileSpeed<=0.f) casings.Spawn(V(origin),V(f::HorizontalRight(yaw)),V(direction));
                             AddShotLook(vfx,game,shot,origin,direction,weapon.projectileSpeed>0.0f);
                             tracerTime = 0.085f;
                             if (shot.hit) hitmarkerTime = 0.16f;
@@ -1824,8 +1663,31 @@ int main() {
                     }
                 }
                 game.Tick(dt);
-                for (const auto& blast:game.sim.Explosions())
-                    if (blast.age==0.0f) vfx.Explosion(V(blast.position));
+                if(game.config.training) {
+                    game.range.Tick(dt,game.sim.Player().position,move.vaulting);
+                    const auto& drill=game.range.Stats();
+                    if(drill.complete&&!recordedDrill) {
+                        recordedDrill=true;
+                        if(game.range.Drill()==f::TrainingDrill::Movement&&drill.gatesCleared==f::TrainingRange::GateCount)
+                            career.courseRuns=std::min(100000,career.courseRuns+1);
+                        if(game.range.Drill()==f::TrainingDrill::Timed){
+                            career.bestRange=std::max(career.bestRange,drill.score);
+                            career.bestChain=std::max(career.bestChain,drill.bestStreak);
+                        }
+                        flui::SaveCareer(career);
+                    }
+                }
+                for(const auto& blast:game.sim.Explosions())if(blast.serial>seenBlast) {
+                    seenBlast=blast.serial;
+                    vfx.Explosion(V(blast.position));audio.Explosion(V(blast.position));
+                    if(game.config.training&&game.range.RegisterBlast(blast.position,blast.radius)>=0)hitmarkerTime=.24f;
+                }
+                const auto coverLast=game.sim.LastCoverEvent();
+                for(unsigned seq=std::max(seenCover+1,coverLast>15?coverLast-15:1u);seq<=coverLast;++seq) {
+                    const auto p=game.sim.CoverEvents()[(seq-1)%16].at;
+                    vfx.CoverCollapse(V(p),{151,130,103,255},int(seq),game.WorldFloor(p.x,p.z));
+                }
+                seenCover=coverLast;
                 dustTick-=dt;
                 if (dustTick<=0) {
                     dustTick=preset==0?.14f:.08f;
@@ -1839,9 +1701,7 @@ int main() {
                     game.match.FinishOnTime();
                 if (game.match.Winner() >= 0) {
                     const auto& score=game.sim.Score();
-                    career.rounds++;
-                    career.wins+=game.match.Winner()==0;
-                    career.kills+=score.playerKills;career.deaths+=score.playerDeaths;
+                    lastXp=career.CompleteMatch(game.match.Winner()==0,score.playerKills,score.playerDeaths);
                     flui::SaveCareer(career);
                     screen=Screen::Results;
                 }
@@ -1888,7 +1748,9 @@ int main() {
             motion.reloading=player.reloadTime>0.f;
             motion.reload=1.f-std::clamp(player.reloadTime/loadout.reloadSeconds,0.f,1.f);
             motion.aiming=move.aiming; motion.crouching=move.crouched||move.prone;
-            motion.grounded=!move.vaulting&&move.eyeOffset<=.09f;
+            motion.grounded=move.grounded;motion.landingImpact=move.landingImpact;
+            motion.sprinting=move.sprinting;motion.tactical=move.tactical;
+            motion.sliding=move.sliding;motion.vaulting=move.vaulting;motion.stridePhase=move.stridePhase;
             motion.fired=viewFired;
             motion.equipped=player.weaponIndex!=previousWeapon;
             motion.inspect=playing&&!mounted&&IsKeyPressed(KEY_I);
@@ -1907,8 +1769,21 @@ int main() {
                                    std::cos(yaw)*std::cos(pitch)};
                 camera.target=Vector3Add(camera.position,V(look));
             }
+            camera.up={0,1,0};
+            const auto viewDir=Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+            if(graphics.cameraShake&&!mounted&&std::fabs(move.cameraRoll)>.01f)
+                camera.up=Vector3RotateByAxisAngle(camera.up,viewDir,move.cameraRoll*DEG2RAD);
+            if(screen==Screen::Playing){
+                audio.Listener(camera);
+                const auto shotLast=game.sim.LastShotEvent();
+                for(unsigned seq=std::max(seenShots+1,shotLast>63?shotLast-63:1u);seq<=shotLast;++seq) {
+                    const auto& shot=game.sim.ShotEvents()[(seq-1)%64];
+                    audio.Shot(V(shot.origin),shot.weapon,shot.quiet,shot.local);
+                }
+                seenShots=shotLast;
+            }
         }
-
+        audio.Update(dt,session?session->config.mapIndex:mapIndex,session&&screen==Screen::Playing);
         if (screen==Screen::Loading && ++loadFrames>=8) {
             newSession(pendingRound);
             spawnFlag=-1;
@@ -1916,7 +1791,7 @@ int main() {
                 session->Deploy(spawnFlag,weaponIndex);
                 session->sim.EquipOptions(savedKit[weaponIndex]);
                 const auto p=session->sim.Player().position;
-                yaw=std::atan2(-p.x,-p.z);
+                yaw=session->config.training?0.f:std::atan2(-p.x,-p.z);
                 enterPlaying();
             } else {
                 options=savedKit[weaponIndex];
@@ -1966,13 +1841,14 @@ int main() {
         const bool drawWorld=session && (screen==Screen::Playing || screen==Screen::Paused ||
                                           screen==Screen::Results || screen==Screen::Loadout ||
                                           (screen==Screen::Settings && settingsReturn==Screen::Paused));
-        if (drawWorld) {
-            const auto& map=session->map;
-            visual.SetAtmosphere(map.hasWater?Color{134,170,174,255}:map.railYard?Color{189,176,154,255}
-                                                               :Color{153,175,161,255},
-                                 map.hasWater?.006f:.0038f,camera.fovy);
+        gCurrentWeather=flart::WeatherAt(drawWorld?session->matchTime:0,
+              drawWorld?session->config.mapIndex:mapIndex,drawWorld?static_cast<flart::WeatherPreset>(session->config.weather):
+              flart::WeatherPreset::Clear,drawWorld?session->config.startHour:16.5f,graphics.weatherFlashes);
+        if(drawWorld){
+            visual.SetAtmosphere(gCurrentWeather.fogColor,gCurrentWeather.fogDensity,camera.fovy);
+            gSun.SetSunDirection(gCurrentWeather.sunDirection);
         }
-        const bool doSun=drawWorld && graphics.sunShadows && preset>=2;
+        const bool doSun=drawWorld && graphics.sunShadows && preset>=2 && gCurrentWeather.daylight>.23f;
         const bool doReflect=drawWorld && graphics.waterReflections && preset>=2 &&
                              session->map.hasWater && camera.position.y>kSeaHeight;
         if (doReflect) PrepareReflectedScene(*session,camera,w,h,troopClock,preset);
@@ -2000,7 +1876,7 @@ int main() {
                                                    : Color{142, 192, 218, 255});
             gAtmosphere.DrawSky(w,h,game.map.railYard?flart::Biome::Rail:
                                     game.map.hasWater?flart::Biome::Tidal:flart::Biome::Granite,
-                                camera,GetTime(),preset>0);
+                                camera,troopClock,preset>0,&gCurrentWeather);
             BeginMode3D(camera);
             const float aspect=float(w)/std::max(1,h);
             // The reflective material uses its own shader; keep it outside the sun receiver pass.
@@ -2008,20 +1884,20 @@ int main() {
             const bool sunActive=doSun && gSun.BeginReceivers();
             DrawArena(game,sceneDetail,&camera,troopClock,game.map.hasWater);
             if (f::BudgetFor(sceneDetail).softContact) {
-                for (const auto& obstacle:game.map.obstacles) {
+                for (const auto& obstacle:game.sim.Obstacles()) {
                     const auto p=V(obstacle.center);
                     if (InView(camera,p,f::Length(obstacle.size),aspect))
-                        f::DrawSoftContactShadow({p.x+.64f,-.020f,p.z-.48f},
+                        f::DrawSoftContactShadow({p.x+.64f,game.WorldFloor(p.x+.64f,p.z-.48f)-.02f,p.z-.48f},
                             {obstacle.size.x*.65f,obstacle.size.z*.65f},.47f,16);
                 }
                 for (const auto& bot:game.sim.Bots()) {
                     if (InView(camera,V(bot.position),1.8f,aspect))
-                        f::DrawSoftContactShadow({bot.position.x,-.012f,bot.position.z},
+                        f::DrawSoftContactShadow({bot.position.x,bot.position.y-.012f,bot.position.z},
                              bot.health>0?Vector2{.71f,.49f}:Vector2{.78f,.56f},.44f,10);
                 }
                 for (const auto& vehicle:game.vehicles) {
                     if (InView(camera,V(vehicle.position),5,aspect))
-                        f::DrawSoftContactShadow({vehicle.position.x,-.014f,vehicle.position.z},
+                        f::DrawSoftContactShadow({vehicle.position.x,game.WorldFloor(vehicle.position.x,vehicle.position.z)-.014f,vehicle.position.z},
                              {1.8f+vehicle.altitude*.05f,2.1f+vehicle.altitude*.05f},
                              std::max(.08f,.50f-vehicle.altitude*.035f),14);
                 }
@@ -2037,26 +1913,29 @@ int main() {
                 troopMotion[i].Update(bots[i],animationDelta);
                 const auto& bot=bots[i];
                 const auto& motion=troopMotion[i];
-                const Vector3 center{bot.position.x,.95f,bot.position.z};
+                const Vector3 center{bot.position.x,bot.position.y+.95f,bot.position.z};
                 if (!InView(camera,center,2.0f,aspect)) continue;
                 const float lod=f::BudgetFor(sceneDetail).troopLod;
                 if (Vector3DistanceSqr(camera.position,center)>lod*lod) {
                     if (bot.health<=0) continue;
                     const Color team=TeamColor(bot.team);
-                    DrawCapsule({center.x,.38f,center.z},{center.x,1.22f,center.z},.23f,4,2,Tint(team,.76f));
-                    DrawSphereEx({center.x,1.62f,center.z},.26f,5,4,team);
+                    DrawCapsule({center.x,bot.position.y+.38f,center.z},{center.x,bot.position.y+1.22f,center.z},.23f,4,2,Tint(team,.76f));
+                    DrawSphereEx({center.x,bot.position.y+1.62f,center.z},.26f,5,4,team);
                 } else if (!DrawImportedSoldier(bot,troopClock,motion)) DrawSoldier(bot,troopClock);
             }
             if (sunActive) gSun.EndReceivers();
             DrawProjectiles(game);
             vfx.Draw(camera,preset);
             casings.Draw();
+            gAtmosphere.DrawPrecipitation(camera,troopClock,gCurrentWeather,preset);
             EndMode3D();
             if (buffered) {
                 visual.End(preset);
                 BeginDrawing();
                 visual.Composite(preset);
             }
+            const auto dark=std::max(0.f,(1-gCurrentWeather.daylight)*.55f+gCurrentWeather.cloudCover*.067f-gCurrentWeather.lightning*.25f);
+            if(dark>.03f)DrawRectangle(0,0,w,h,Fade({6,14,30,255},dark));
             if (screen==Screen::Playing && game.mounted<0 && game.sim.Player().health>0 && equipmentTarget.id) {
                 DrawTexturePro(equipmentTarget.texture,
                     {0,0,float(equipmentTarget.texture.width),-float(equipmentTarget.texture.height)},
@@ -2093,7 +1972,7 @@ int main() {
             ClearBackground({101,126,139,255});
             gAtmosphere.DrawSky(w,h,menuScene->map.railYard?flart::Biome::Rail:
                                    menuScene->map.hasWater?flart::Biome::Tidal:flart::Biome::Granite,
-                                vista,menuClock,true);
+                                vista,menuClock,true,&gCurrentWeather);
             BeginMode3D(vista);
             DrawArena(*menuScene,f::SceneDetail::Low,&vista,menuClock);
             EndMode3D();
@@ -2111,9 +1990,9 @@ int main() {
             return hit;
         };
         if (screen == Screen::Title) {
-            flui::Text("FIELDLITE  /  CROSSWIND",67,51,14,flui::Steel,true);
-            Text("FIELDLITE",61,84,86);
-            SmallLabel("Combined-arms sandbox",67,191,24,kWhite);
+            flui::Text("FIELDLITE  /  VANGUARD",67,51,14,flui::Steel,true);
+            Text("VANGUARD",61,88,78);
+            SmallLabel("FieldLite 2.0  /  Public test build",67,190,20,kWhite);
             SmallLabel("OFFLINE OPERATIONS",67,254,15,flui::Steel);
             if(mainButton(0,"Play",true)){mapOnly=false; screen=Screen::Setup;}
             if(mainButton(1,"Arsenal")){options=savedKit[weaponIndex];screen=Screen::Arsenal;}
@@ -2121,16 +2000,18 @@ int main() {
             if(mainButton(3,"Settings")){settingsReturn=Screen::Title;screen=Screen::Settings;}
             if(mainButton(4,"Career statistics"))screen=Screen::Career;
             if(mainButton(5,"Exit"))running=false;
-            Panel({915,535,299,107});
-            SmallLabel("FIELD TRAINING",935,548,13,flui::Steel);
-            SmallLabel("8 s practice  /  45 s match",935,569,16,kWhite);
-            if (flui::Button({935,596,258,32},"Quick Demo",false,16,true)) {
-                pendingRound={};pendingRound.mapIndex=mapIndex;pendingRound.botCount=8;
-                pendingRound.rules.startingTickets=48;pendingRound.timeLimit=45.f;
+            Panel({778,460,436,178});
+            Text("FIELD TEST FACILITY",803,480,15,flui::Steel,true);
+            Text("Training range",800,508,32);
+            SmallLabel("Target drills and a six-gate movement course",803,554,16);
+            if (flui::Button({801,586,386,36},"Enter range",true,16,true)) {
+                pendingRound={};pendingRound.mapIndex=0;pendingRound.botCount=0;
+                pendingRound.training=true;pendingRound.startHour=13.f;
+                pendingRound.weather=int(flart::WeatherPreset::Clear);
                 loadDirect=true;loadFrames=0;screen=Screen::Loading;
             }
             flui::Rule(66,660,1148);
-            SmallLabel("LOCAL PLAY     /     VERSION 0.13.0",67,674,13);
+            SmallLabel("LOCAL PLAY     /     2.0  /  ALPHA 01",67,674,13);
             SmallLabel(f::MapNames()[mapIndex].c_str(),974,674,13);
         }
         else if (screen==Screen::Setup) {
@@ -2148,21 +2029,28 @@ int main() {
             if(!mapOnly){
                 Panel({64,360,760,201});
                 Text("Rules of engagement",84,374,24);
-                if(UiButton({84,419,344,52},"Battle / Tickets",gameMode==f::MatchMode::Battle,20))gameMode=f::MatchMode::Battle;
-                if(UiButton({446,419,350,52},"Skirmish / Score",gameMode==f::MatchMode::Skirmish,20))gameMode=f::MatchMode::Skirmish;
+                if(UiButton({84,419,227,52},"Conquest",gameMode==f::MatchMode::Battle,18))gameMode=f::MatchMode::Battle;
+                if(UiButton({326,419,227,52},"Skirmish",gameMode==f::MatchMode::Skirmish,18))gameMode=f::MatchMode::Skirmish;
+                if(UiButton({568,419,227,52},"Hardpoint",gameMode==f::MatchMode::Hardpoint,18))gameMode=f::MatchMode::Hardpoint;
                 float n=float(botsPerTeam);
                 if(flui::Slider({85,500,706,40},"Soldiers per team",n,4,40,9))botsPerTeam=int(n);
                 Panel({846,360,370,201});
-                Text("Field briefing",867,379,24);
-                SmallLabel("Capture control points across the map.",869,429,17);
-                SmallLabel("Deploy from a friendly sector.",869,459,17);
+                Text("Weather & time",867,374,24);
+                constexpr const char* wx[]={"Dynamic","Clear","Overcast","Rain","Storm","Fog"};
+                for(int i=0;i<6;++i)
+                    if(UiButton({869.f+(i%3)*106,415.f+(i/3)*36,100,32},wx[i],weatherChoice==i,13))weatherChoice=i;
+                if(UiButton({869,494,320,31},nightStart?"Start: Night / 22:00":"Start: Day / 14:00",nightStart,14))nightStart=!nightStart;
+                SmallLabel(gameMode==f::MatchMode::Hardpoint?"Score by holding the rotating zone.":
+                           gameMode==f::MatchMode::Skirmish?"Infantry only. First to the score limit.":
+                           "Capture zones, preserve team tickets.",869,533,14);
             }
             if(UiButton({64,620,170,49},"Back"))screen=Screen::Title;
             if(UiButton({948,620,268,49},mapOnly?"Confirm map":"Choose loadout",true)) {
                 if(mapOnly) screen=Screen::Title;
                 else {
                     pendingRound={};pendingRound.mapIndex=mapIndex;pendingRound.botCount=botsPerTeam;
-                    pendingRound.rules.mode=gameMode;
+                    pendingRound.rules.mode=gameMode;pendingRound.rules.scoreLimit=gameMode==f::MatchMode::Hardpoint?90:60;
+                    pendingRound.weather=weatherChoice;pendingRound.startHour=nightStart?22.f:14.f;
                     loadDirect=false;loadFrames=0;screen=Screen::Loading;
                 }
             }
@@ -2191,8 +2079,8 @@ int main() {
             const bool caret=searchFocus&&(!graphics.uiMotion||std::fmod(GetTime(),1.)<.56);
             const auto queryLabel=weaponSearch+(caret?"|":"");
             Text(queryLabel.empty()?"Find a weapon":queryLabel.c_str(),92,246,14,weaponSearch.empty()?kMuted:kWhite);
-            constexpr const char* tabs[]={"Starter","Assault","SMG","Support","Precision","Shotgun","Sidearm"};
-            for(int i=0;i<7;++i) {
+            constexpr const char* tabs[]={"Starter","Assault","SMG","Support","Precision","Shotgun","Sidearm","Heavy"};
+            for(int i=0;i<8;++i) {
                 if(UiButton({82.f+(i%3)*84,279.f+(i/3)*26,78,23},tabs[i],weaponSearch.empty()&&armorTab==i,12)){
                     armorTab=i;arsenalOffset=0;weaponSearch.clear();
                 }
@@ -2292,7 +2180,7 @@ int main() {
                 session->Deploy(spawnFlag,weaponIndex);
                 session->sim.EquipOptions(options);
                 const auto p=session->sim.Player().position;
-                yaw=std::atan2(-p.x,-p.z);pitch=0;
+                yaw=session->config.training?0.f:std::atan2(-p.x,-p.z);pitch=0;
                 locomotion.Reset();move={};viewMotion.Reset();prone=false;
                 enterPlaying();
             }
@@ -2328,10 +2216,11 @@ int main() {
                 struct Row{const char* title;bool* enabled;};
                 Row controls[]={{"HUD visible",&graphics.hudVisible},{"Minimap",&graphics.minimap},
                     {"Compass",&graphics.compass},{"Combat feed",&graphics.feed},
-                    {"Camera shake",&graphics.cameraShake},{"Decorative motion",&graphics.uiMotion}};
-                for(int i=0;i<6;++i)
+                    {"Camera shake",&graphics.cameraShake},{"Decorative motion",&graphics.uiMotion},
+                    {"Weather lightning flashes",&graphics.weatherFlashes}};
+                for(int i=0;i<7;++i)
                     if(flui::Toggle({635.f+(i%2)*281,301.f+(i/2)*60,267,45},controls[i].title,*controls[i].enabled))save();
-                SmallLabel("Motion blur is not used.",637,502,15);
+                SmallLabel("Lightning flashes are off by default; motion blur is not used.",637,556,14);
             } else {
                 static constexpr const char* names[]={"Low","Medium","High","Ultra"};
                 static constexpr const char* detail[]={"Direct render / short detail range","Edge smoothing / color grading",
@@ -2361,12 +2250,19 @@ int main() {
                 SmallLabel(labels[i],int(x)+20,262,16,flui::Steel);
                 Text(TextFormat("%d",values[i]),int(x)+19,293,59);
             }
+            Panel({64,442,1152,119});
+            Text(TextFormat("RANK %d   /   %d XP TOTAL",career.Rank(),career.xp),85,459,21,flui::Steel,true);
+            flui::Rect({85,507,494,4},flui::Edge);
+            flui::Rect({85,507,494.f*career.RankProgress()/250.f,4},flui::Steel);
+            SmallLabel(TextFormat("%d / 250 XP to next rank",career.RankProgress()),85,519,14);
+            Text(TextFormat("RANGE BEST %d   /   STREAK %d   /   COURSE %d",career.bestRange,career.bestChain,career.courseRuns),
+                 653,490,17,kWhite);
             if(UiButton({64,620,172,49},"Back"))screen=Screen::Title;
         }
         else if(screen==Screen::Loading) {
             Panel({64,446,559,165});
             SmallLabel("OPERATIONS / PREPARING SESSION",84,465,14,flui::Steel);
-            Text(f::MapNames()[pendingRound.mapIndex].c_str(),82,495,39);
+            Text(pendingRound.training?"Vanguard Test Range":f::MapNames()[pendingRound.mapIndex].c_str(),82,495,39);
             flui::Rect({85,560,515,4},flui::Edge);
             flui::Rect({85,560,82,4},flui::Steel);
             SmallLabel("Preparing map, teams and objectives…",85,577,15);
@@ -2378,20 +2274,20 @@ int main() {
             const bool battle=session->match.Mode()==f::MatchMode::Battle;
             flui::Header("AFTER ACTION / MATCH REPORT",draw?"Draw":(blue?"Blue victory":"Red victory"),session->map.name.c_str());
             const int seconds=int(session->matchTime);
-            SmallLabel(TextFormat("%s   /   %02d:%02d",battle?"BATTLE":"SKIRMISH",seconds/60,seconds%60),66,196,15,flui::Steel);
+            SmallLabel(TextFormat("%s   /   %02d:%02d",ModeName(session->match.Mode()),seconds/60,seconds%60),66,196,15,flui::Steel);
             for(int team=0;team<2;++team) {
                 const int x=64+586*team;
                 const Color c=team==0?kBlue:kRed;
-                const int value=battle?(team==0?outcome.blueTickets:outcome.redTickets):
-                                        (team==0?outcome.blueFrags:outcome.redFrags);
+                const int value=TeamScore(session->match,team);
                 Panel({float(x),234,566,196});
                 Text(team==0?"Blue team":"Red team",x+22,252,22,c);
                 Text(TextFormat("%d",value),x+22,291,54);
-                SmallLabel(battle?"TICKETS":"SCORE",x+23,367,14);
+                SmallLabel(battle?"TICKETS":session->match.Mode()==f::MatchMode::Hardpoint?"ZONE SECONDS":"SCORE",x+23,367,14);
                 if(battle)SmallLabel(TextFormat("%d objectives held",team==0?outcome.bluePoints:outcome.redPoints),x+249,362,17);
             }
             Panel({64,451,1152,94});
-            Text(TextFormat("Personal result   /   %d eliminations   /   %d deaths",score.playerKills,score.playerDeaths),87,477,24);
+            Text(TextFormat("Personal result   /   %d eliminations   /   %d deaths",score.playerKills,score.playerDeaths),87,465,24);
+            SmallLabel(TextFormat("+%d XP   /   RANK %d",lastXp,career.Rank()),87,508,16,flui::Steel);
             if(UiButton({64,620,172,49},"Main menu")||IsKeyPressed(KEY_ESCAPE)){session.reset();screen=Screen::Title;}
             else if(UiButton({748,620,188,49},"New match")){session.reset();mapOnly=false;screen=Screen::Setup;}
             else if(UiButton({948,620,268,49},"Rematch",true)) {
@@ -2404,9 +2300,22 @@ int main() {
         }
         if(menuDraw)flui::End();
         EndDrawing();
+        if(benchmarking && ++frameCounter>60) {
+            sampleMs.push_back(GetFrameTime()*1000.f);
+            if(int(sampleMs.size())>=benchFrames)running=false;
+        }
+    }
+    if(benchmarking&&!sampleMs.empty()){
+        float total=0;
+        for(float t:sampleMs)total+=t;
+        std::sort(sampleMs.begin(),sampleMs.end());
+        const float mean=total/sampleMs.size(),p95=sampleMs[size_t((sampleMs.size()-1)*.95f)];
+        std::printf("FIELDLITE_BENCH map=%d preset=%d frames=%zu resolution=1280x720 mean_ms=%.3f p95_ms=%.3f avg_fps=%.2f\n",
+                    benchMap,benchPreset,sampleMs.size(),mean,p95,mean>0?1000.f/mean:0.f);
     }
     if (cursorDisabled) EnableCursor();
     visual.Unload();
+    gTerrain.Unload();
     gAtmosphere.Unload();
     gSun.Unload();
     gWater.Unload();

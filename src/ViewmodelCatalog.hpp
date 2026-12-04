@@ -12,7 +12,10 @@ inline constexpr std::array<const char*,kGameWeaponCount> kViewKeys{{
     "assaultrifle_1","support-harrison","assaultrifle_3","sniperrifle_1",
     "sniperrifle_6","sniperrifle_2","sniperrifle_3","sniperrifle_5","sniperrifle_4",
     "shotgun_2","shotgun_1","shotgun_3",
-    "pistol_4","pistol_1","pistol_2","pistol_6"
+    "pistol_4","pistol_1","pistol_2","pistol_6",
+#define FIELDLITE_ITEM(name, art, role, ...) art,
+#include "ExpansionArsenal.inc"
+#undef FIELDLITE_ITEM
 }};
 
 inline int ViewmodelScaleRank(int id) {

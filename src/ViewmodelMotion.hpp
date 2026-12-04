@@ -19,6 +19,9 @@ struct ViewmodelInput {
     bool fired = false;     // One-frame impulse; not a held trigger.
     bool equipped = false;  // One-frame selection-change impulse.
     bool inspect = false;   // One-frame visual action request.
+    bool sprinting=false,tactical=false,sliding=false,vaulting=false;
+    float landingImpact=-1.f; // -1 preserves the legacy air-to-ground detector.
+    float stridePhase=-1.f; // Optional movement-synchronized phase in radians.
 };
 
 struct ViewmodelPose {
@@ -53,7 +56,13 @@ public:
         if (in.reloading || in.aiming || in.equipped || in.fired || speed > 0.82f)
             inspectClock_ = kInspectSeconds;
 
-        aim_ = Approach(aim_, in.aiming && !in.reloading ? 1.0f : 0.0f, 14.0f, dt);
+        const bool traversing=in.sliding || in.vaulting;
+        const bool run=in.sprinting && !in.aiming && !in.reloading && !traversing;
+        sprint_ = Approach(sprint_,run ? (in.tactical ? 1.f : .56f) : 0.f,run ? 11.f : 16.f,dt);
+        slide_ = Approach(slide_,in.sliding?1.f:0.f,13.f,dt);
+        vault_ = Approach(vault_,in.vaulting?1.f:0.f,14.f,dt);
+        if(traversing || run) inspectClock_=kInspectSeconds;
+        aim_ = Approach(aim_, in.aiming && !in.reloading && !traversing ? 1.0f : 0.0f, 14.0f, dt);
         crouch_ = Approach(crouch_, in.crouching ? 1.0f : 0.0f, 11.0f, dt);
         stride_ = Approach(stride_, in.grounded ? speed : 0.0f, 11.5f, dt);
         air_ = Approach(air_, in.grounded ? 0.0f : 1.0f, 7.0f, dt);
@@ -63,15 +72,17 @@ public:
         const float pitchTarget = dt > 1e-5f ? Clean(in.lookPitch, -45.0f, 45.0f)/dt : 0.0f;
         swayYaw_ = Approach(swayYaw_, std::clamp(-yawTarget*0.012f,-4.5f,4.5f), 15.0f, dt);
         swayPitch_ = Approach(swayPitch_, std::clamp(-pitchTarget*0.010f,-3.0f,3.0f), 15.0f, dt);
-        if (in.grounded && !lastGrounded_) landing_ = std::max(landing_, air_ + 0.20f);
+        if (in.landingImpact>=0) landing_=std::max(landing_,Clean(in.landingImpact,0.f,1.f));
+        else if(in.grounded && !lastGrounded_) landing_=std::max(landing_,air_+.20f);
         lastGrounded_ = in.grounded;
 
         stridePhase_ = std::fmod(stridePhase_ + dt*(3.0f + 6.0f*stride_), 6.283185307f);
         idlePhase_ = std::fmod(idlePhase_ + dt*2.15f, 6.283185307f);
         const float aimReduce = 1.0f - 0.76f*aim_;
-        const float bob = stride_*aimReduce*(1.0f - 0.48f*crouch_);
-        const float swing = std::sin(stridePhase_);
-        const float steps = std::cos(stridePhase_*2.0f);
+        const float bob = stride_*aimReduce*(1.0f - 0.48f*crouch_)*(1.f-.75f*std::max(slide_,vault_));
+        const float gait=std::isfinite(in.stridePhase) && in.stridePhase>=0 ? in.stridePhase : stridePhase_;
+        const float swing = std::sin(gait);
+        const float steps = std::cos(gait*2.0f);
         ViewmodelPose p;
         p.aimBlend = aim_;
         p.x = swing*bob*0.024f + swayYaw_*0.0025f*aimReduce;
@@ -81,6 +92,14 @@ public:
         p.pitch = swayPitch_*aimReduce - kick_*6.4f + air_*2.8f - landing_*3.3f;
         p.yaw = swayYaw_*aimReduce + swing*bob*0.9f;
         p.roll = -swayYaw_*0.42f*aimReduce + swing*bob*2.1f - crouch_*1.3f;
+
+        // Traversal motion is presentation only, layered onto the base posture.
+        p.x+=.094f*sprint_-.075f*slide_-.04f*vault_;
+        p.y-=.092f*sprint_+.085f*slide_+.31f*vault_;
+        p.z-=.043f*sprint_+.026f*slide_+.06f*vault_;
+        p.pitch+=20.f*sprint_-6.f*slide_+19.f*vault_;
+        p.yaw+=11.f*sprint_-7.f*slide_;
+        p.roll-=17.f*sprint_-19.f*slide_+9.f*vault_;
 
         // Draw/inspect/reload are art-direction envelopes, not instructions
         // for the represented object. Their shapes are normalized.
@@ -134,6 +153,7 @@ private:
         return t*t*(3.0f-2.0f*t);
     }
 
+    float sprint_=0, slide_=0, vault_=0;
     float aim_ = 0.0f, crouch_ = 0.0f, stride_ = 0.0f, air_ = 0.0f;
     float stridePhase_ = 0.0f, idlePhase_ = 0.0f, swayYaw_ = 0.0f, swayPitch_ = 0.0f;
     float kick_ = 0.0f, action_ = 0.0f, landing_ = 0.0f;
