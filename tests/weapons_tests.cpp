@@ -1,4 +1,5 @@
 #include "Weapons.hpp"
+#include "ViewmodelCatalog.hpp"
 
 #include <cmath>
 #include <cstdlib>
@@ -32,7 +33,7 @@ bool Near(float a, float b, float tolerance = 0.00001f) {
 }
 
 void TestSevenPlayableWeapons() {
-    Check(WeaponCount() == 7, "catalog exposes seven selectable weapons");
+    Check(WeaponCount() == 37, "catalog preserves seven originals and adds thirty profiles");
     const WeaponId ids[] = {WeaponId::Rifle, WeaponId::SMG, WeaponId::Pistol,
                             WeaponId::Sniper, WeaponId::LMG, WeaponId::Shotgun,
                             WeaponId::Launcher};
@@ -55,6 +56,33 @@ void TestSevenPlayableWeapons() {
         Check(weapon.splashRadius >= 0.0f, "splash radius is nonnegative");
     }
     Check(names.size() == 7, "every weapon has a distinct name");
+}
+
+void TestNewLoadouts() {
+    std::set<std::string> names, art;
+    for(int id=0;id<WeaponCount();++id) {
+        const auto key=static_cast<WeaponId>(id);
+        const auto& spec=GetWeaponSpec(key);
+        names.insert(spec.name);
+        if(id>=7) art.insert(kViewKeys[id]);
+        Simulation s=Simulation::CreateDefault();
+        s.SelectWeapon(id);
+        const int before=s.Player().ammo;
+        const auto shot=s.FirePlayer(s.Player().position,{0,0,1});
+        Check(shot.fired&&s.Player().ammo==before-1,"every profile consumes a round");
+        WeaponOptions o; o.largeMag=true; o.optic=Optic::Dot; o.grip=true; o.quiet=true;
+        const auto tuned=ApplyGameAttachments(key,o,true);
+        s.EquipOptions(o);
+        const int total=s.Player().ammo+s.Player().reserve;
+        Check(s.ReloadPlayer(),"modified profile reloads");
+        s.Tick(tuned.reloadSeconds+.06f);
+        Check(s.Player().ammo==tuned.magazine&&s.Player().ammo+s.Player().reserve==total,
+              "modifiers change capacity without spawning ammunition");
+        if(id!=6) Check(tuned.magazine>spec.magazine&&tuned.spreadRadians<spec.spreadRadians,
+                        "capacity and aiming modifiers affect the game");
+    }
+    Check(int(names.size())==WeaponCount(),"all named profiles are unique");
+    Check(art.size()==30&&!art.count(""),"thirty distinct art keys for new profiles");
 }
 
 void TestWeaponRolesAreDistinct() {
@@ -140,6 +168,7 @@ void TestSpreadHandlesVerticalAndZeroCone() {
 int main() {
     TestSevenPlayableWeapons();
     TestWeaponRolesAreDistinct();
+    TestNewLoadouts();
     TestSpreadIsDeterministicAndSeedSensitive();
     TestSpreadIsNormalizedAndBounded();
     TestSpreadHandlesVerticalAndZeroCone();
