@@ -1,5 +1,6 @@
-# FieldLite 0.11.0 для Windows x64
+# FieldLite 0.12.0 для Windows x64
 
+Изменения интерфейса и управление описаны в [MERIDIAN.md](MERIDIAN.md).
 FieldLite — самостоятельная low-poly игра, вдохновлённая Ravenfield.
 
 1. Полностью распакуй ZIP в отдельную папку.

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FieldLite VERSION 0.11.0 LANGUAGES C CXX)
+project(FieldLite VERSION 0.12.0 LANGUAGES C CXX)
 
 if(MSVC)
     # All targets, including raylib's dependencies, use /MT or /MTd.
@@ -81,7 +81,7 @@ if(BUILD_TESTING)
     add_executable(simulation_tests tests/simulation_tests.cpp)
     target_link_libraries(simulation_tests PRIVATE fieldlite_core)
     add_test(NAME simulation_tests COMMAND simulation_tests)
-    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input player_movement viewmodel_motion)
+    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input player_movement viewmodel_motion ui_progress)
         add_executable(${component}_tests tests/${component}_tests.cpp)
         target_link_libraries(${component}_tests PRIVATE fieldlite_core)
         add_test(NAME ${component}_tests COMMAND ${component}_tests)
@@ -94,10 +94,25 @@ endif()
 install(TARGETS FieldLite RUNTIME DESTINATION . COMPONENT FieldLiteRuntime)
 install(FILES raylib_LICENSE.txt DESTINATION . COMPONENT FieldLiteRuntime)
 
+set(FIELDLITE_UI_DIR "${CMAKE_CURRENT_SOURCE_DIR}/ui-fonts")
+if(NOT IS_DIRECTORY "${FIELDLITE_UI_DIR}")
+    if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/FieldLite-ui-fonts.zip")
+        message(FATAL_ERROR "The Meridian font assets are missing.")
+    endif()
+    set(ui_root "${CMAKE_CURRENT_BINARY_DIR}/fieldlite-fonts")
+    file(MAKE_DIRECTORY "${ui_root}")
+    file(ARCHIVE_EXTRACT INPUT "${CMAKE_CURRENT_SOURCE_DIR}/FieldLite-ui-fonts.zip" DESTINATION "${ui_root}")
+    set(FIELDLITE_UI_DIR "${ui_root}/ui-fonts")
+endif()
+
 # Copy optional external asset packs beside the executable.
 add_custom_target(fieldlite_assets
     COMMAND "${CMAKE_COMMAND}" -E copy_directory
             "${FIELDLITE_ASSET_DIR}" "$<TARGET_FILE_DIR:FieldLite>/assets"
+    COMMAND "${CMAKE_COMMAND}" -E copy_directory
+            "${FIELDLITE_UI_DIR}" "$<TARGET_FILE_DIR:FieldLite>/assets/ui"
     VERBATIM)
 add_dependencies(FieldLite fieldlite_assets)
 install(DIRECTORY "${FIELDLITE_ASSET_DIR}/" DESTINATION assets COMPONENT FieldLiteRuntime)
+
+install(DIRECTORY "${FIELDLITE_UI_DIR}/" DESTINATION assets/ui COMPONENT FieldLiteRuntime)
