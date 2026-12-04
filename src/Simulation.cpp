@@ -1,0 +1,533 @@
+#include "Simulation.hpp"
+#include "Maps.hpp"
+#include "Weapons.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <utility>
+
+namespace fieldlite {
+namespace {
+
+constexpr float kPlayerRadius = 0.44f;
+constexpr float kBotRadius = 0.44f;
+constexpr float kBotRespawnSeconds = 4.0f;
+
+float Dot(Vec3 a, Vec3 b) { return a.x*b.x + a.y*b.y + a.z*b.z; }
+
+float RaySphere(Vec3 origin, Vec3 direction, Vec3 center, float radius) {
+    const Vec3 offset = Subtract(origin, center);
+    const float b = Dot(offset, direction);
+    const float c = Dot(offset, offset) - radius*radius;
+    const float discriminant = b*b - c;
+    if (discriminant < 0.0f) return std::numeric_limits<float>::infinity();
+    const float t1 = -b - std::sqrt(discriminant);
+    const float t2 = -b + std::sqrt(discriminant);
+    if (t1 >= 0) return t1;
+    return t2 >= 0 ? t2 : std::numeric_limits<float>::infinity();
+}
+
+float RayBox(Vec3 origin, Vec3 direction, const Obstacle& box) {
+    const float infinity = std::numeric_limits<float>::infinity();
+    const Vec3 min = Subtract(box.center, Scale(box.size, 0.5f));
+    const Vec3 max = Add(box.center, Scale(box.size, 0.5f));
+    const float o[] = {origin.x, origin.y, origin.z};
+    const float d[] = {direction.x, direction.y, direction.z};
+    const float lo[] = {min.x, min.y, min.z};
+    const float hi[] = {max.x, max.y, max.z};
+    float nearT = 0.0f;
+    float farT = infinity;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (std::fabs(d[axis]) < 0.00001f) {
+            if (o[axis] < lo[axis] || o[axis] > hi[axis]) return infinity;
+            continue;
+        }
+        float t1 = (lo[axis] - o[axis]) / d[axis];
+        float t2 = (hi[axis] - o[axis]) / d[axis];
+        if (t1 > t2) std::swap(t1, t2);
+        nearT = std::max(nearT, t1);
+        farT = std::min(farT, t2);
+        if (nearT > farT) return infinity;
+    }
+    return nearT;
+}
+
+Vec3 BotChest(const BotState& bot) { return Add(bot.position, {0.0f, 1.05f, 0.0f}); }
+
+float RayBot(Vec3 origin, Vec3 direction, const BotState& bot) {
+    const float x = bot.position.x;
+    const float z = bot.position.z;
+    float hit = RaySphere(origin, direction, {x, 1.92f, z}, 0.37f);
+    const Obstacle hitboxes[] = {
+        {{x, 1.1f, z}, {0.75f, 1.1f, 0.47f}},
+        {{x-0.23f, 0.35f, z}, {0.26f, 0.73f, 0.34f}},
+        {{x+0.23f, 0.35f, z}, {0.26f, 0.73f, 0.34f}},
+        {{x-0.5f, 1.07f, z}, {0.28f, 0.75f, 0.35f}},
+        {{x+0.5f, 1.07f, z}, {0.28f, 0.75f, 0.35f}},
+        {{x, 2.22f, z}, {0.77f, 0.16f, 0.6f}}
+    };
+    for (const auto& part : hitboxes) hit = std::min(hit, RayBox(origin, direction, part));
+    return hit;
+}
+
+int TeamIndex(Team team) { return team == Team::Blue ? 0 : 1; }
+
+} // namespace
+
+Vec3 Add(Vec3 a, Vec3 b) { return {a.x + b.x, a.y + b.y, a.z + b.z}; }
+Vec3 Subtract(Vec3 a, Vec3 b) { return {a.x - b.x, a.y - b.y, a.z - b.z}; }
+Vec3 Scale(Vec3 a, float f) { return {a.x*f, a.y*f, a.z*f}; }
+float Length(Vec3 v) { return std::sqrt(Dot(v, v)); }
+Vec3 Normalize(Vec3 v) {
+    const float len = Length(v);
+    return len < 0.00001f ? Vec3{} : Scale(v, 1.0f/len);
+}
+Vec3 HorizontalForward(float yawRadians) {
+    return {std::sin(yawRadians), 0.0f, std::cos(yawRadians)};
+}
+Vec3 HorizontalRight(float yawRadians) {
+    // The raylib camera looking along +Z has screen-right towards -X.
+    return {-std::cos(yawRadians), 0.0f, std::sin(yawRadians)};
+}
+float YawAfterMouse(float yawRadians, float deltaX, float sensitivity) {
+    return yawRadians - deltaX*sensitivity;
+}
+
+Simulation::Simulation(Scenario scenario)
+    : player_(scenario.player), bots_(std::move(scenario.bots)), obstacles_(std::move(scenario.obstacles)), mapHalfSize_(std::max(5.0f, scenario.mapHalfSize)) {
+    for (int i = 0; i < WeaponCount(); ++i) {
+        const auto& spec = GetWeaponSpec(static_cast<WeaponId>(i));
+        weaponAmmo_[static_cast<size_t>(i)] = {spec.magazine, spec.reserve};
+    }
+    if (player_.weaponIndex < 0 || player_.weaponIndex >= WeaponCount()) player_.weaponIndex = 0;
+    weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
+    respawnPoint_ = player_.position;
+}
+
+Simulation Simulation::CreateDefault() {
+    Scenario s;
+    s.player.position = {0.0f, 1.65f, -32.0f};
+    // Twin lanes, concrete barricades and staggered crates.
+    s.obstacles = {
+        {{-17, 2.0f, -8}, {9, 4, 3}}, {{17, 2.0f, 8}, {9, 4, 3}},
+        {{-12, 1.5f, 11}, {4, 3, 4}}, {{12, 1.5f, -11}, {4, 3, 4}},
+        {{-1, 1.2f, 3}, {5, 2.4f, 3}}, {{5, 1.2f, -5}, {3, 2.4f, 5}},
+        {{-29, 2.0f, 19}, {5, 4, 9}}, {{29, 2.0f, -19}, {5, 4, 9}},
+        {{-26, 1.3f, -18}, {3, 2.6f, 3}}, {{25, 1.3f, 20}, {3, 2.6f, 3}}
+    };
+    for (int i = 0; i < 4; ++i) {
+        BotState ally;
+        ally.team = Team::Blue;
+        ally.position = {-16.0f + i*7.0f, 0, -29.0f + (i%2)*3.0f};
+        ally.spawn = ally.position;
+        ally.fireCooldown = 0.3f + 0.15f*i;
+        ally.strafePhase = i*1.7f;
+        s.bots.push_back(ally);
+    }
+    for (int i = 0; i < 7; ++i) {
+        BotState enemy;
+        enemy.team = Team::Red;
+        enemy.position = {-27.0f + i*9.0f, 0, 29.0f - (i%2)*4.0f};
+        enemy.spawn = enemy.position;
+        enemy.fireCooldown = 0.7f + 0.17f*i;
+        enemy.strafePhase = i*1.3f;
+        s.bots.push_back(enemy);
+    }
+    return Simulation(std::move(s));
+}
+
+bool Simulation::Collides(float x, float z, float radius) const {
+    if (x < -mapHalfSize_+radius || x > mapHalfSize_-radius || z < -mapHalfSize_+radius || z > mapHalfSize_-radius) return true;
+    for (const auto& box : obstacles_) {
+        const float halfX = box.size.x*0.5f;
+        const float halfZ = box.size.z*0.5f;
+        const float nearestX = std::clamp(x, box.center.x-halfX, box.center.x+halfX);
+        const float nearestZ = std::clamp(z, box.center.z-halfZ, box.center.z+halfZ);
+        const float dx = x-nearestX;
+        const float dz = z-nearestZ;
+        if (dx*dx + dz*dz < radius*radius) return true;
+    }
+    return false;
+}
+
+Vec3 Simulation::TryMove(Vec3 position, Vec3 delta, float radius) const {
+    const int steps = std::max(1, static_cast<int>(std::ceil(std::max(std::fabs(delta.x), std::fabs(delta.z)) / 0.22f)));
+    const float dx = delta.x/steps;
+    const float dz = delta.z/steps;
+    for (int i = 0; i < steps; ++i) {
+        if (!Collides(position.x + dx, position.z, radius)) position.x += dx;
+        if (!Collides(position.x, position.z + dz, radius)) position.z += dz;
+    }
+    return position;
+}
+
+void Simulation::MovePlayer(Vec3 delta) {
+    if (player_.health <= 0) return;
+    player_.position = TryMove(player_.position, delta, kPlayerRadius);
+}
+
+void Simulation::SetPlayerPosition(Vec3 location) {
+    if (player_.health > 0) player_.position = location;
+}
+
+void Simulation::SetPlayerElevation(float metersAboveGround) {
+    if (player_.health <= 0) return;
+    player_.position.y = 1.65f + std::clamp(metersAboveGround, -0.65f, 2.0f);
+}
+
+float Simulation::NearestCoverHit(Vec3 origin, Vec3 direction, float limit) const {
+    float hit = limit;
+    for (const auto& box : obstacles_) hit = std::min(hit, RayBox(origin, direction, box));
+    return hit;
+}
+
+bool Simulation::LineOfSight(Vec3 start, Vec3 end) const {
+    const Vec3 between = Subtract(end, start);
+    const float distance = Length(between);
+    if (distance < 0.0001f) return true;
+    return NearestCoverHit(start, Scale(between, 1.0f/distance), distance) >= distance-0.001f;
+}
+
+bool Simulation::ReloadPlayer() {
+    const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+    if (player_.health <= 0 || player_.reloadTime > 0 || player_.ammo >= spec.magazine || player_.reserve <= 0) return false;
+    player_.reloadTime = spec.reloadSeconds;
+    return true;
+}
+
+void Simulation::SelectWeapon(int index) {
+    if (index < 0 || index >= WeaponCount() || player_.weaponIndex == index) return;
+    weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
+    player_.weaponIndex = index;
+    const auto ammo = weaponAmmo_[static_cast<size_t>(index)];
+    player_.ammo = ammo.ammo;
+    player_.reserve = ammo.reserve;
+    player_.reloadTime = 0.0f;
+    player_.fireCooldown = 0.0f;
+}
+
+void Simulation::SetTeamObjective(Team team, Vec3 location) {
+    const int index = TeamIndex(team);
+    teamObjectives_[static_cast<size_t>(index)] = location;
+    hasTeamObjective_[static_cast<size_t>(index)] = true;
+}
+
+void Simulation::ClearTeamObjective(Team team) { hasTeamObjective_[static_cast<size_t>(TeamIndex(team))] = false; }
+void Simulation::SetRespawnPoint(Vec3 location) { respawnPoint_ = location; }
+
+void Simulation::ClearSquadOrders() {
+    for (auto& bot : bots_) bot.hasSquadOrder = false;
+}
+
+int Simulation::CommandSquad(Vec3 location, float maxRadius, int maxFollowers) {
+    ClearSquadOrders();
+    if (!std::isfinite(maxRadius) || maxRadius <= 0 || maxFollowers <= 0) return 0;
+    std::vector<std::pair<float, size_t>> nearby;
+    for (size_t i = 0; i < bots_.size(); ++i) {
+        const auto& bot = bots_[i];
+        if (bot.team != Team::Blue || bot.health <= 0) continue;
+        const Vec3 difference = Subtract(bot.position, player_.position);
+        const float distance = std::sqrt(difference.x*difference.x+difference.z*difference.z);
+        if (distance <= maxRadius) nearby.emplace_back(distance, i);
+    }
+    std::sort(nearby.begin(), nearby.end());
+    const int recruited = std::min(maxFollowers, static_cast<int>(nearby.size()));
+    for (int i = 0; i < recruited; ++i) {
+        auto& bot = bots_[nearby[static_cast<size_t>(i)].second];
+        bot.hasSquadOrder = true;
+        bot.squadObjective = location;
+        bot.navigationCooldown = 0.0f;
+    }
+    return recruited;
+}
+
+void Simulation::DamageBot(int index, float damage, Team attacker, bool isPlayer) {
+    auto& bot = bots_[static_cast<size_t>(index)];
+    if (bot.health <= 0 || bot.team == attacker) return;
+    bot.health = std::max(0.0f, bot.health-damage);
+    if (bot.health == 0.0f) {
+        bot.respawnTime = kBotRespawnSeconds;
+        if (attacker == Team::Blue) ++score_.blue;
+        else ++score_.red;
+        if (isPlayer) ++score_.playerKills;
+    }
+}
+
+ShotResult Simulation::FirePlayer(Vec3 origin, Vec3 direction) {
+    ShotResult result{};
+    if (player_.health <= 0 || player_.ammo <= 0 || player_.fireCooldown > 0 || player_.reloadTime > 0) return result;
+    const Vec3 ray = Normalize(direction);
+    if (Length(ray) < 0.001f) return result;
+    const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+    --player_.ammo;
+    player_.fireCooldown = spec.fireInterval;
+    result.fired = true;
+    if (spec.projectileSpeed > 0.0f) {
+        const Vec3 scatter = ApplySpread(ray, spec, ++shotCounter_);
+        ProjectileState projectile;
+        projectile.position = origin;
+        projectile.velocity = Scale(scatter, spec.projectileSpeed);
+        projectile.damage = spec.damage;
+        projectile.splashRadius = spec.splashRadius;
+        projectile.remainingLife = spec.range/spec.projectileSpeed;
+        projectiles_.push_back(projectile);
+        result.impact = Add(origin, Scale(scatter, 2.0f));
+        return result;
+    }
+
+    const int pellets = std::max(1, spec.pellets);
+    for (int pellet = 0; pellet < pellets; ++pellet) {
+        const Vec3 scatter = ApplySpread(ray, spec, ++shotCounter_);
+        float nearest = NearestCoverHit(origin, scatter, spec.range);
+        const Vec3 impact = Add(origin, Scale(scatter, nearest));
+        int hitIndex = -1;
+        for (size_t i = 0; i < bots_.size(); ++i) {
+            const auto& bot = bots_[i];
+            if (bot.team != Team::Red || bot.health <= 0) continue;
+            const float hit = RayBot(origin, scatter, bot);
+            if (hit < nearest) {
+                nearest = hit;
+                hitIndex = static_cast<int>(i);
+            }
+        }
+        if (pellet == 0) result.impact = impact;
+        if (hitIndex >= 0) {
+            result.hit = true;
+            result.hitBotIndex = hitIndex;
+            result.impact = Add(origin, Scale(scatter, nearest));
+            DamageBot(hitIndex, spec.damage, Team::Blue, true);
+            result.killed = result.killed || bots_[static_cast<size_t>(hitIndex)].health <= 0;
+        }
+    }
+    return result;
+}
+
+ShotResult Simulation::FireVehicleWeapon(Vec3 origin, Vec3 direction, float damage,
+                                         float blastRadius, Team attacker) {
+    ShotResult result;
+    if (!std::isfinite(damage) || damage <= 0 || !std::isfinite(blastRadius) || blastRadius < 0) return result;
+    const Vec3 ray = Normalize(direction);
+    if (Length(ray) < 0.001f) return result;
+    result.fired = true;
+    if (blastRadius > 0) {
+        ProjectileState rocket;
+        rocket.position = origin;
+        rocket.velocity = Scale(ray, 55.0f);
+        rocket.damage = damage;
+        rocket.splashRadius = blastRadius;
+        rocket.team = attacker;
+        rocket.remainingLife = 3.6f;
+        projectiles_.push_back(rocket);
+        result.impact = Add(origin, Scale(ray, 1.5f));
+        return result;
+    }
+    float nearest = NearestCoverHit(origin, ray, 200.0f);
+    int botHit = -1;
+    for (size_t i = 0; i < bots_.size(); ++i) {
+        if (bots_[i].team == attacker || bots_[i].health <= 0) continue;
+        const float distance = RayBot(origin, ray, bots_[i]);
+        if (distance < nearest) {
+            nearest = distance;
+            botHit = static_cast<int>(i);
+        }
+    }
+    result.impact = Add(origin, Scale(ray, nearest));
+    if (botHit >= 0) {
+        result.hit = true;
+        result.hitBotIndex = botHit;
+        DamageBot(botHit, damage, attacker, attacker == Team::Blue);
+        result.killed = bots_[static_cast<size_t>(botHit)].health <= 0;
+    }
+    if (attacker == Team::Red && player_.health > 0) {
+        const float playerHit = RaySphere(origin, ray, Add(player_.position, {0, -0.5f, 0}), 0.65f);
+        if (playerHit < nearest) {
+            player_.health = std::max(0.0f, player_.health-damage);
+            result.hit = true;
+            result.impact = Add(origin, Scale(ray, playerHit));
+            if (player_.health <= 0) {
+                result.killed = true;
+                player_.respawnTime = 3.0f;
+                ++score_.playerDeaths;
+                ++score_.red;
+            }
+        }
+    }
+    return result;
+}
+
+void Simulation::TickProjectiles(float dt) {
+    for (auto& explosion : explosions_) explosion.age += dt;
+    explosions_.erase(std::remove_if(explosions_.begin(), explosions_.end(), [](const ExplosionState& x) {
+        return x.age >= 0.75f;
+    }), explosions_.end());
+
+    for (size_t i = 0; i < projectiles_.size();) {
+        auto& projectile = projectiles_[i];
+        const float distance = Length(projectile.velocity)*dt;
+        const Vec3 direction = Normalize(projectile.velocity);
+        float impactDistance = NearestCoverHit(projectile.position, direction, distance);
+        bool impact = impactDistance < distance;
+        if (projectile.position.y + projectile.velocity.y*dt <= 0.0f) {
+            impact = true;
+            impactDistance = std::min(impactDistance, distance);
+        }
+        for (const auto& bot : bots_) {
+            if (bot.team == projectile.team || bot.health <= 0) continue;
+            const float contact = RayBot(projectile.position, direction, bot);
+            if (contact < impactDistance && contact <= distance) {
+                impactDistance = contact;
+                impact = true;
+            }
+        }
+        projectile.position = Add(projectile.position, Scale(direction, impactDistance));
+        projectile.remainingLife -= dt;
+        if (impact || projectile.remainingLife <= 0) {
+            explosions_.push_back({projectile.position, 0});
+            if (projectile.team == Team::Red && player_.health > 0) {
+                const float fromPlayer = Length(Subtract(player_.position, projectile.position));
+                if (fromPlayer < projectile.splashRadius) {
+                    player_.health = std::max(0.0f, player_.health -
+                        projectile.damage * (1.0f-fromPlayer/projectile.splashRadius));
+                    if (player_.health <= 0) {
+                        player_.respawnTime = 3.0f;
+                        ++score_.playerDeaths;
+                        ++score_.red;
+                    }
+                }
+            }
+            for (size_t botIndex = 0; botIndex < bots_.size(); ++botIndex) {
+                const float fromCenter = Length(Subtract(BotChest(bots_[botIndex]), projectile.position));
+                if (fromCenter < projectile.splashRadius && bots_[botIndex].team != projectile.team) {
+                    const float fraction = 1.0f-fromCenter/projectile.splashRadius;
+                    DamageBot(static_cast<int>(botIndex), projectile.damage*(0.3f+0.7f*fraction), projectile.team, projectile.team == Team::Blue);
+                }
+            }
+            projectiles_.erase(projectiles_.begin() + static_cast<std::ptrdiff_t>(i));
+        } else {
+            ++i;
+        }
+    }
+}
+
+void Simulation::Tick(float seconds) {
+    if (!std::isfinite(seconds) || seconds <= 0) return;
+    float remaining = std::min(seconds, 8.0f);
+    while (remaining > 0.000001f) {
+        const float step = std::min(remaining, 0.04f);
+        TickSmall(step);
+        remaining -= step;
+    }
+}
+
+void Simulation::TickSmall(float dt) {
+    simulationTime_ += dt;
+    TickProjectiles(dt);
+    player_.fireCooldown = std::max(0.0f, player_.fireCooldown-dt);
+    if (player_.reloadTime > 0) {
+        player_.reloadTime -= dt;
+        if (player_.reloadTime <= 0) {
+            player_.reloadTime = 0;
+            const int magazine = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex)).magazine;
+            const int transfer = std::min(magazine-player_.ammo, player_.reserve);
+            player_.ammo += transfer;
+            player_.reserve -= transfer;
+        }
+    }
+    if (player_.health <= 0) {
+        player_.respawnTime -= dt;
+        if (player_.respawnTime <= 0) {
+            player_.health = 100;
+            player_.position = respawnPoint_;
+            const auto& spec = GetWeaponSpec(static_cast<WeaponId>(player_.weaponIndex));
+            player_.ammo = spec.magazine;
+            player_.reserve = spec.reserve;
+            weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
+            player_.fireCooldown = 0;
+            player_.reloadTime = 0;
+            player_.respawnTime = 0;
+        }
+    }
+
+    for (size_t i = 0; i < bots_.size(); ++i) {
+        auto& bot = bots_[i];
+        if (bot.health <= 0) {
+            bot.respawnTime -= dt;
+            if (bot.respawnTime <= 0) {
+                bot.position = bot.spawn;
+                bot.health = 100;
+                bot.fireCooldown = 0.5f;
+                bot.respawnTime = 0;
+            }
+            continue;
+        }
+        bot.fireCooldown = std::max(0.0f, bot.fireCooldown-dt);
+        Vec3 target{};
+        int targetBot = -1;
+        bool targetPlayer = false;
+        float nearestDistance = std::numeric_limits<float>::infinity();
+        const Vec3 eye = Add(bot.position, {0, 1.4f, 0});
+
+        if (bot.team == Team::Red && player_.health > 0) {
+            target = Add(player_.position, {0, -0.4f, 0});
+            nearestDistance = Length(Subtract(target, eye));
+            targetPlayer = true;
+        }
+        for (size_t other = 0; other < bots_.size(); ++other) {
+            if (i == other || bots_[other].team == bot.team || bots_[other].health <= 0) continue;
+            const Vec3 candidate = BotChest(bots_[other]);
+            const float distance = Length(Subtract(candidate, eye));
+            if (distance < nearestDistance) {
+                nearestDistance = distance;
+                target = candidate;
+                targetBot = static_cast<int>(other);
+                targetPlayer = false;
+            }
+        }
+        const int teamIndex = TeamIndex(bot.team);
+        const bool hasObjective = bot.hasSquadOrder || hasTeamObjective_[static_cast<size_t>(teamIndex)];
+        const bool engageEnemy = (targetPlayer || targetBot >= 0) &&
+            (nearestDistance < 24.0f || !hasObjective) &&
+            LineOfSight(eye, target);
+        if (hasObjective && !engageEnemy) {
+            target = bot.hasSquadOrder ? bot.squadObjective : teamObjectives_[static_cast<size_t>(teamIndex)];
+            targetPlayer = false;
+            targetBot = -1;
+        } else if (!targetPlayer && targetBot < 0) {
+            continue;
+        }
+
+        const Vec3 flatDelta = {target.x-bot.position.x, 0, target.z-bot.position.z};
+        const float flatDistance = Length(flatDelta);
+        const bool pursuingObjective = hasObjective && !engageEnemy;
+        if (flatDistance > (pursuingObjective ? 1.25f : 9.5f)) {
+            bot.navigationCooldown -= dt;
+            if (bot.navigationCooldown <= 0.0f) {
+                bot.navigationDirection = NavigateTowards(bot.position, target, obstacles_, mapHalfSize_, kBotRadius);
+                bot.navigationCooldown = 0.18f + static_cast<float>(i%5)*0.011f;
+            }
+            const Vec3 approach = Scale(bot.navigationDirection, dt*(pursuingObjective ? 4.6f : 3.9f));
+            bot.position = TryMove(bot.position, approach, kBotRadius);
+        } else if (flatDistance > 2.0f && !pursuingObjective) {
+            // Close-range movement creates some motion even in a simple duel.
+            const Vec3 right = Normalize({-flatDelta.z, 0, flatDelta.x});
+            const float strafe = std::sin(simulationTime_*0.85f + bot.strafePhase);
+            bot.position = TryMove(bot.position, Scale(right, dt*1.8f*strafe), kBotRadius);
+        }
+
+        if (pursuingObjective || bot.fireCooldown > 0 || nearestDistance > 37.0f || !LineOfSight(eye, target)) continue;
+        bot.fireCooldown = 0.85f + 0.13f*(static_cast<float>(i%4));
+        if (targetPlayer) {
+            player_.health = std::max(0.0f, player_.health-9.0f);
+            if (player_.health <= 0) {
+                player_.respawnTime = 3.0f;
+                ++score_.playerDeaths;
+                ++score_.red;
+            }
+        } else {
+            DamageBot(targetBot, 13.0f, bot.team, false);
+        }
+    }
+}
+
+} // namespace fieldlite
