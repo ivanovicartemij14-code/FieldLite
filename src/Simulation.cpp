@@ -104,6 +104,8 @@ Simulation::Simulation(Scenario scenario)
     weaponAmmo_[static_cast<size_t>(player_.weaponIndex)] = {player_.ammo, player_.reserve};
     respawnPoint_ = player_.position;
     diverseBots_=scenario.diverseBots;
+    std::array<unsigned,2> nextSlot{};
+    for (auto& bot : bots_) bot.objectiveSlot=nextSlot[static_cast<size_t>(TeamIndex(bot.team))]++;
     if (diverseBots_) {
         for (size_t i=0;i<bots_.size();++i) {
             bots_[i].weaponIndex=7+static_cast<int>((i*11)%30);
@@ -158,13 +160,35 @@ bool Simulation::Collides(float x, float z, float radius) const {
     return false;
 }
 
-Vec3 Simulation::TryMove(Vec3 position, Vec3 delta, float radius) const {
+bool Simulation::BodyBlocks(Vec3 from,Vec3 to,float radius,int actor) const {
+    // Translation may always reduce overlap, which makes respawn/teleport overlap escapable.
+    const bool player=actor==-1;
+    const bool verticallyClear=player_.position.y>=3.65f;
+    if (player && (!playerBodyEnabled_ || verticallyClear)) return false;
+    const auto overlaps=[&](Vec3 target,float targetRadius) {
+        const float reach=radius+targetRadius;
+        const float nx=to.x-target.x, nz=to.z-target.z;
+        if (nx*nx+nz*nz>=reach*reach) return false;
+        const float ox=from.x-target.x, oz=from.z-target.z;
+        return nx*nx+nz*nz<ox*ox+oz*oz+0.000001f;
+    };
+    if (!player && playerBodyEnabled_ && !verticallyClear && player_.health>0 &&
+        overlaps(player_.position,kPlayerRadius)) return true;
+    for (size_t i=0;i<bots_.size();++i)
+        if (static_cast<int>(i)!=actor && bots_[i].health>0 &&
+            overlaps(bots_[i].position,kBotRadius)) return true;
+    return false;
+}
+
+Vec3 Simulation::TryMove(Vec3 position, Vec3 delta, float radius, int bodyActor) const {
     const int steps = std::max(1, static_cast<int>(std::ceil(std::max(std::fabs(delta.x), std::fabs(delta.z)) / 0.22f)));
     const float dx = delta.x/steps;
     const float dz = delta.z/steps;
     for (int i = 0; i < steps; ++i) {
-        if (!Collides(position.x + dx, position.z, radius)) position.x += dx;
-        if (!Collides(position.x, position.z + dz, radius)) position.z += dz;
+        if (dx!=0 && !Collides(position.x+dx,position.z,radius) &&
+            !BodyBlocks(position,{position.x+dx,position.y,position.z},radius,bodyActor)) position.x+=dx;
+        if (dz!=0 && !Collides(position.x,position.z+dz,radius) &&
+            !BodyBlocks(position,{position.x,position.y,position.z+dz},radius,bodyActor)) position.z+=dz;
     }
     return position;
 }
@@ -173,7 +197,7 @@ bool Simulation::CanOccupy(float x,float z) const { return !Collides(x,z,kPlayer
 
 void Simulation::MovePlayer(Vec3 delta) {
     if (player_.health <= 0) return;
-    player_.position = TryMove(player_.position, delta, kPlayerRadius);
+    player_.position = TryMove(player_.position, delta, kPlayerRadius,-1);
 }
 
 void Simulation::SetPlayerPosition(Vec3 location) {
@@ -251,12 +275,23 @@ void Simulation::HurtPlayer(float amount,Vec3 source) {
 }
 
 void Simulation::SetTeamObjective(Team team, Vec3 location) {
-    const int index = TeamIndex(team);
-    teamObjectives_[static_cast<size_t>(index)] = location;
-    hasTeamObjective_[static_cast<size_t>(index)] = true;
+    const auto index=static_cast<size_t>(TeamIndex(team));
+    teamObjectiveCounts_[index]=std::isfinite(location.x) && std::isfinite(location.z) ? 1u : 0u;
+    teamObjectives_[index][0]=location;
 }
 
-void Simulation::ClearTeamObjective(Team team) { hasTeamObjective_[static_cast<size_t>(TeamIndex(team))] = false; }
+void Simulation::SetTeamObjectives(Team team,const std::vector<Vec3>& locations) {
+    const auto index=static_cast<size_t>(TeamIndex(team));
+    auto& count=teamObjectiveCounts_[index];
+    count=0;
+    for (const Vec3 p : locations) {
+        if (!std::isfinite(p.x) || !std::isfinite(p.z)) continue;
+        teamObjectives_[index][count++]=p;
+        if (count==teamObjectives_[index].size()) break;
+    }
+}
+
+void Simulation::ClearTeamObjective(Team team) { teamObjectiveCounts_[static_cast<size_t>(TeamIndex(team))]=0; }
 void Simulation::SetRespawnPoint(Vec3 location) { respawnPoint_ = location; }
 
 void Simulation::ClearSquadOrders() {
@@ -280,6 +315,17 @@ int Simulation::CommandSquad(Vec3 location, float maxRadius, int maxFollowers) {
         auto& bot = bots_[nearby[static_cast<size_t>(i)].second];
         bot.hasSquadOrder = true;
         bot.squadObjective = location;
+        if (recruited > 1) {
+            // Fan out around the marker, retaining the exact marker as fallback.
+            for (int attempt = 0; attempt < 8; ++attempt) {
+                const float angle = 6.2831853f*static_cast<float>(i)/recruited + .39f*attempt;
+                const Vec3 slot = Add(location,{2.4f*std::cos(angle), 0, 2.4f*std::sin(angle)});
+                if (!Collides(slot.x,slot.z,kBotRadius)) {
+                    bot.squadObjective=slot;
+                    break;
+                }
+            }
+        }
         bot.navigationCooldown = 0.0f;
     }
     return recruited;
@@ -492,6 +538,10 @@ void Simulation::TickSmall(float dt) {
                 bot.fireCooldown = 0.5f;
                 bot.respawnTime = 0;
                 bot.botReload=0;
+                bot.awarenessCooldown=0;
+                bot.reactionTime=0;
+                bot.trackedEnemy=bot.pursuedEnemy=-1;
+                bot.navigationCooldown=0;
                 if(diverseBots_) bot.ammo=GetWeaponSpec(static_cast<WeaponId>(bot.weaponIndex)).magazine;
             }
             continue;
@@ -502,73 +552,104 @@ void Simulation::TickSmall(float dt) {
             bot.botReload=std::max(0.0f,bot.botReload-dt);
             if(bot.botReload==0) bot.ammo=botKit.magazine;
         }
-        Vec3 target{};
-        int targetBot = -1;
-        bool targetPlayer = false;
-        float nearestDistance = std::numeric_limits<float>::infinity();
+        constexpr int kPlayerTarget=-2, kNoTarget=-1;
         const Vec3 eye = Add(bot.position, {0, 1.4f, 0});
+        const float maxEngagement=diverseBots_?std::clamp(botKit.range*.27f,13.0f,48.0f):37.0f;
+        const auto teamIndex=static_cast<size_t>(TeamIndex(bot.team));
+        const unsigned objectiveCount=teamObjectiveCounts_[teamIndex];
+        const bool hasObjective=bot.hasSquadOrder || objectiveCount>0;
+        const auto validEnemy=[&](int target) {
+            return target==kPlayerTarget ? bot.team==Team::Red && player_.health>0 :
+                target>=0 && static_cast<size_t>(target)<bots_.size() && bots_[target].team!=bot.team && bots_[target].health>0;
+        };
+        const auto targetPosition=[&](int target) {
+            return target==kPlayerTarget ? Vec3{player_.position.x,std::max(.16f,player_.position.y-.4f),player_.position.z}
+                                         : BotChest(bots_[target]);
+        };
+        bot.awarenessCooldown -= dt;
+        bot.reactionTime = std::max(0.0f, bot.reactionTime-dt);
+        if (bot.awarenessCooldown<=0 || (bot.trackedEnemy!=kNoTarget && !validEnemy(bot.trackedEnemy))) {
+            int closest=kNoTarget, visible=kNoTarget;
+            float closest2=std::numeric_limits<float>::infinity();
+            const float awarenessRange=hasObjective ? std::min(maxEngagement,24.0f) : maxEngagement;
+            float visual2=awarenessRange*awarenessRange;
+            const auto consider=[&](int candidate) {
+                const Vec3 point=targetPosition(candidate);
+                const Vec3 delta=Subtract(point,eye);
+                const float distance2=Dot(delta,delta);
+                if (distance2<closest2) { closest2=distance2; closest=candidate; }
+                if (distance2<visual2 && LineOfSight(eye,point)) { visual2=distance2; visible=candidate; }
+            };
+            if (validEnemy(kPlayerTarget)) consider(kPlayerTarget);
+            for (size_t other=0; other<bots_.size(); ++other)
+                if (validEnemy(static_cast<int>(other))) consider(static_cast<int>(other));
+            if (visible!=bot.trackedEnemy)
+                bot.reactionTime=.14f+.025f*static_cast<float>(i%5);
+            bot.trackedEnemy=visible;
+            bot.pursuedEnemy=closest;
+            bot.awarenessCooldown=.16f+.018f*static_cast<float>(i%7);
+        }
 
-        if (bot.team == Team::Red && player_.health > 0) {
-            target = Add(player_.position, {0, -0.4f, 0});
-            nearestDistance = Length(Subtract(target, eye));
-            targetPlayer = true;
-        }
-        for (size_t other = 0; other < bots_.size(); ++other) {
-            if (i == other || bots_[other].team == bot.team || bots_[other].health <= 0) continue;
-            const Vec3 candidate = BotChest(bots_[other]);
-            const float distance = Length(Subtract(candidate, eye));
-            if (distance < nearestDistance) {
-                nearestDistance = distance;
-                target = candidate;
-                targetBot = static_cast<int>(other);
-                targetPlayer = false;
-            }
-        }
-        const int teamIndex = TeamIndex(bot.team);
-        const bool hasObjective = bot.hasSquadOrder || hasTeamObjective_[static_cast<size_t>(teamIndex)];
-        const bool engageEnemy = (targetPlayer || targetBot >= 0) &&
-            (nearestDistance < 24.0f || !hasObjective) &&
-            LineOfSight(eye, target);
-        if (hasObjective && !engageEnemy) {
-            target = bot.hasSquadOrder ? bot.squadObjective : teamObjectives_[static_cast<size_t>(teamIndex)];
-            targetPlayer = false;
-            targetBot = -1;
-        } else if (!targetPlayer && targetBot < 0) {
-            continue;
-        }
-
-        const Vec3 flatDelta = {target.x-bot.position.x, 0, target.z-bot.position.z};
-        const float flatDistance = Length(flatDelta);
-        const bool pursuingObjective = hasObjective && !engageEnemy;
+        const bool engageEnemy=validEnemy(bot.trackedEnemy) &&
+            (!hasObjective || Length(Subtract(targetPosition(bot.trackedEnemy),eye))<24.0f);
+        const bool pursuingObjective=hasObjective && !engageEnemy;
+        if (!engageEnemy && !pursuingObjective && !validEnemy(bot.pursuedEnemy)) continue;
+        const int enemy=engageEnemy ? bot.trackedEnemy : bot.pursuedEnemy;
+        const Vec3 target=pursuingObjective
+            ? (bot.hasSquadOrder ? bot.squadObjective : teamObjectives_[teamIndex][bot.objectiveSlot%std::max(1u,objectiveCount)])
+            : targetPosition(enemy);
+        const Vec3 flatDelta={target.x-bot.position.x,0,target.z-bot.position.z};
+        const float flatDistance=Length(flatDelta);
         const float spacing = !diverseBots_ ? 9.5f : ClassOf(static_cast<WeaponId>(bot.weaponIndex))==WeaponClass::Precision
                                              ? 13.0f : ClassOf(static_cast<WeaponId>(bot.weaponIndex))==WeaponClass::Shotgun
                                              ? 6.0f : 9.0f;
-        if (flatDistance > (pursuingObjective ? 1.25f : spacing)) {
-            bot.navigationCooldown -= dt;
-            if (bot.navigationCooldown <= 0.0f) {
-                bot.navigationDirection = NavigateTowards(bot.position, target, obstacles_, mapHalfSize_, kBotRadius);
-                bot.navigationCooldown = 0.18f + static_cast<float>(i%5)*0.011f;
+        Vec3 velocity{};
+        const Vec3 goalDiff={target.x-bot.navigationGoal.x,0,target.z-bot.navigationGoal.z};
+        if (flatDistance>(pursuingObjective ? 1.1f : engageEnemy ? spacing : 1.0f)) {
+            bot.navigationCooldown-=dt;
+            if (bot.navigationCooldown<=0 || Dot(goalDiff,goalDiff)>16.0f) {
+                bot.navigationDirection=NavigateTowards(bot.position,target,obstacles_,mapHalfSize_,kBotRadius);
+                bot.navigationGoal=target;
+                bot.navigationCooldown=.31f+.023f*static_cast<float>(i%7);
             }
-            const Vec3 approach = Scale(bot.navigationDirection, dt*(pursuingObjective ? 4.6f : 3.9f));
-            bot.position = TryMove(bot.position, approach, kBotRadius);
-        } else if (flatDistance > 2.0f && !pursuingObjective) {
-            // Close-range movement creates some motion even in a simple duel.
-            const Vec3 right = Normalize({-flatDelta.z, 0, flatDelta.x});
-            const float strafe = std::sin(simulationTime_*0.85f + bot.strafePhase);
-            bot.position = TryMove(bot.position, Scale(right, dt*1.8f*strafe), kBotRadius);
+            velocity=Scale(bot.navigationDirection,pursuingObjective ? 4.6f : 3.9f);
+        } else if (engageEnemy && flatDistance>.1f) {
+            const Vec3 right=Normalize({-flatDelta.z,0,flatDelta.x});
+            const float strafe=std::sin(simulationTime_*.95f+bot.strafePhase+static_cast<float>(i)*.47f);
+            velocity=Scale(right,1.8f*strafe);
+            if (flatDistance<spacing*.53f && bot.botReload<=0)
+                velocity=Add(velocity,Scale(Normalize(flatDelta),-1.6f));
         }
 
-        const float maxEngagement=diverseBots_?std::clamp(botKit.range*.27f,13.0f,48.0f):37.0f;
-        if(pursuingObjective || bot.fireCooldown>0 || bot.botReload>0 ||
-           nearestDistance>maxEngagement || !LineOfSight(eye,target)) continue;
+        Vec3 separation{};
+        int neighbors=0;
+        for (size_t other=0; other<bots_.size(); ++other) {
+            if (other==i || bots_[other].team!=bot.team || bots_[other].health<=0) continue;
+            const Vec3 away=Subtract(bot.position,bots_[other].position);
+            const float sq=away.x*away.x+away.z*away.z;
+            if (sq>=2.89f) continue;
+            const float distance=std::sqrt(sq);
+            const Vec3 axis=distance>.001f ? Vec3{away.x/distance,0,away.z/distance} : Vec3{i<other ? -1.0f : 1.0f,0,0};
+            separation=Add(separation,Scale(axis,(1.7f-distance)/1.7f));
+            ++neighbors;
+        }
+        // Keep the side step subordinate to route following in tight passages.
+        if (neighbors) velocity=Add(velocity,Scale(separation,2.65f/std::sqrt(static_cast<float>(neighbors))));
+        bot.position=TryMove(bot.position,Scale(velocity,dt),kBotRadius,static_cast<int>(i));
+
+        if (!engageEnemy || bot.fireCooldown>0 || bot.botReload>0 || bot.reactionTime>0 || !validEnemy(enemy)) continue;
+        const Vec3 newEye=Add(bot.position,{0,1.4f,0});
+        const Vec3 shotTarget=targetPosition(enemy);
+        const Vec3 shotDelta=Subtract(shotTarget,newEye);
+        if (Dot(shotDelta,shotDelta)>maxEngagement*maxEngagement || !LineOfSight(newEye,shotTarget)) continue;
         bot.fireCooldown=diverseBots_ ? std::clamp(.65f+botKit.fireInterval*.55f,.71f,1.35f)
                                         +.08f*static_cast<float>(i%4)
                                       :.85f+.13f*static_cast<float>(i%4);
         const float balance=diverseBots_?std::clamp(botKit.damage*.23f+
             (botKit.pellets>1?4.7f:0.0f),7.3f,14.4f):13.0f;
         if(diverseBots_ && --bot.ammo<=0) bot.botReload=botKit.reloadSeconds*.7f;
-        if(targetPlayer) HurtPlayer(diverseBots_?balance*.77f:9.0f,eye);
-        else DamageBot(targetBot,balance,bot.team,false);
+        if(enemy==kPlayerTarget) HurtPlayer(diverseBots_?balance*.77f:9.0f,newEye);
+        else DamageBot(enemy,balance,bot.team,false);
     }
 }
 

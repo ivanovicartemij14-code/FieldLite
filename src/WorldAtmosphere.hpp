@@ -20,68 +20,62 @@ public:
         static constexpr const char* names[] = {"grass", "asphalt", "gravel", "concrete", "water"};
         bool ready = true;
         for (size_t i = 0; i < surfaces_.size(); ++i) {
-            surfaces_[i] = Open(names[i]);
+            surfaces_[i] = Open(names[i],true);
             ready = ready && surfaces_[i].id != 0;
         }
         clouds_ = Open("clouds");
+        LoadSkyShader();
         return ready && clouds_.id != 0;
     }
 
     void Unload() {
         for (Texture2D& texture : surfaces_) Close(texture);
         Close(clouds_);
+        if (sky_.id != 0) UnloadShader(sky_);
+        sky_={};
     }
 
-    // Call before BeginMode3D, after the frame clear. Layers are screen-space
-    // projections of a distant compass-fixed sky, not a texture on the arena.
+    // Fullscreen draw, but every pixel's color is picked by a ray in world
+    // coordinates, exactly like a skybox at infinity. Position is intentionally
+    // ignored; the camera orientation/FOV and target aspect are not.
     void DrawSky(int w, int h, Biome type, const Camera3D& c, double seconds,
                  bool clouds = true) const {
+        if (rlGetActiveFramebuffer()!=0) {
+            w=GetRenderWidth(); h=GetRenderHeight();
+        }
         if (w < 1 || h < 1) return;
-        constexpr float pi = 3.14159265359f;
-        const SkyColors palette = Palette(type);
-        const Vector3 dir{c.target.x-c.position.x,c.target.y-c.position.y,c.target.z-c.position.z};
-        const float span = std::sqrt(dir.x*dir.x+dir.z*dir.z);
-        const float fovy = std::clamp(c.fovy,30.0f,120.0f)*pi/180.0f;
-        const float lens = float(h)*.5f/std::tan(fovy*.5f);
-        const float horizon = float(h)*.5f + lens*std::clamp(dir.y/std::max(span,.02f),-1.6f,1.6f);
-        const auto colorAt = [&](float y) {
-            const float altitude=(horizon-y)/lens;
-            if (altitude < 0.0f) return Mix(palette.horizon,palette.below,-altitude*1.16f);
-            if (altitude < .36f) return Mix(palette.horizon,palette.air,altitude/.36f);
-            return Mix(palette.air,palette.zenith,(altitude-.36f)*1.24f);
-        };
-        // Enough vertical stops to keep the horizon transition smooth when
-        // leaning from a first-person view into a high chase camera.
-        constexpr int bands = 8;
-        for (int i=0; i<bands; ++i) {
-            const int a=i*h/bands, b=(i+1)*h/bands;
-            DrawRectangleGradientV(0,a,w,b-a,colorAt(float(a)),colorAt(float(b)));
+        const SkyColors palette=Palette(type);
+        const SkyView view=ComputeView(c,w,h);
+        if (!sky_.id) {
+            DrawSkyFallback(w,h,palette,view);
+            return;
         }
-
-        // Soft solar aureole, brighter over the harbour and broken by the cloud layer.
-        const Vector3 sunDir{-.57f,.51f,.64f};
-        if (dir.x*sunDir.x+dir.y*sunDir.y+dir.z*sunDir.z>.1f) {
-            const Vector2 p=GetWorldToScreenEx({c.position.x+300*sunDir.x,
-                c.position.y+300*sunDir.y,c.position.z+300*sunDir.z},c,w,h);
-            const float radius=std::max(3.0f,lens*.017f);
-            if (p.x > -radius*10 && p.x < w+radius*10 && p.y > -radius*10 && p.y < h+radius*10) {
-                DrawCircleGradient(p,radius*(type==Biome::Tidal?7.8f:6.7f),
-                    Color{252,216,153,100},Color{253,223,174,0});
-                DrawCircleV(p,radius,Color{255,242,202,234});
-            }
+        const Vector2 size{float(w),float(h)};
+        const auto color=[](Color p) -> Vector4 {return {p.r/255.0f,p.g/255.0f,p.b/255.0f,p.a/255.0f};};
+        const Vector4 zenith=color(palette.zenith),air=color(palette.air),horizon=color(palette.horizon),
+                      below=color(palette.below),cloud=color(palette.cloud);
+        const int useCloud=clouds && clouds_.id!=0 && c.projection!=CAMERA_ORTHOGRAPHIC;
+        const float drift=static_cast<float>(std::fmod(seconds*.0018,1.0));
+        BeginShaderMode(sky_);
+        SetShaderValue(sky_,loc_.size,&size,SHADER_UNIFORM_VEC2);
+        SetShaderValue(sky_,loc_.forward,&view.forward,SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky_,loc_.right,&view.right,SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky_,loc_.up,&view.up,SHADER_UNIFORM_VEC3);
+        SetShaderValue(sky_,loc_.tangent,&view.tangent,SHADER_UNIFORM_VEC2);
+        SetShaderValue(sky_,loc_.zenith,&zenith,SHADER_UNIFORM_VEC4);
+        SetShaderValue(sky_,loc_.air,&air,SHADER_UNIFORM_VEC4);
+        SetShaderValue(sky_,loc_.horizon,&horizon,SHADER_UNIFORM_VEC4);
+        SetShaderValue(sky_,loc_.below,&below,SHADER_UNIFORM_VEC4);
+        SetShaderValue(sky_,loc_.cloud,&cloud,SHADER_UNIFORM_VEC4);
+        SetShaderValue(sky_,loc_.useCloud,&useCloud,SHADER_UNIFORM_INT);
+        SetShaderValue(sky_,loc_.drift,&drift,SHADER_UNIFORM_FLOAT);
+        if (useCloud) {
+            DrawTexturePro(clouds_,{0,0,float(clouds_.width),float(clouds_.height)},
+                           {0,0,float(w),float(h)},{},0.0f,WHITE);
+        } else {
+            DrawRectangle(0,0,w,h,WHITE);
         }
-
-        if (clouds && clouds_.id != 0) {
-            const float yaw = std::atan2(dir.x,dir.z);
-            const float hfov = 2.0f*std::atan(std::tan(fovy*.5f)*float(w)/float(h));
-            const float portion = hfov/(2.0f*pi);
-            const float slow = float(std::fmod(seconds*.0018,1.0));
-            const float u = .5f+yaw/(2.0f*pi)-portion*.5f+slow;
-            const float top = horizon-lens*.97f;
-            const float depth = lens*.90f;
-            DrawTexturePro(clouds_,{u*clouds_.width,0.0f,portion*clouds_.width,float(clouds_.height)},
-                {0.0f,top,float(w),depth},{0,0},0,palette.cloud);
-        }
+        EndShaderMode();
     }
 
     // Call inside BeginMode3D. Metre-aligned coordinates mean adjacent planes
@@ -109,6 +103,34 @@ public:
         return true;
     }
 
+    // Texture the six faces of plain procedural geometry without adding
+    // a second coplanar shell. Coordinates are local to the current matrix.
+    bool DrawCladBox(Surface mat,Vector3 c,Vector3 size,Color tint,float span=3.0f) const {
+        const auto i=static_cast<size_t>(mat);
+        if(i>=surfaces_.size()||!surfaces_[i].id||span<.1f)return false;
+        const float l=c.x-size.x*.5f,r=c.x+size.x*.5f;
+        const float b=c.y-size.y*.5f,t=c.y+size.y*.5f;
+        const float n=c.z-size.z*.5f,f=c.z+size.z*.5f;
+        const auto face=[span,tint](Vector3 a,Vector3 d,Vector3 e,Vector3 g,Vector3 normal,float u,float v,float light){
+            const auto shade=[light](unsigned char d){return static_cast<unsigned char>(d*light);};
+            rlColor4ub(shade(tint.r),shade(tint.g),shade(tint.b),tint.a);
+            rlNormal3f(normal.x,normal.y,normal.z);
+            rlTexCoord2f(0,0);rlVertex3f(a.x,a.y,a.z);
+            rlTexCoord2f(u/span,0);rlVertex3f(d.x,d.y,d.z);
+            rlTexCoord2f(u/span,v/span);rlVertex3f(e.x,e.y,e.z);
+            rlTexCoord2f(0,v/span);rlVertex3f(g.x,g.y,g.z);
+        };
+        rlSetTexture(surfaces_[i].id);rlBegin(RL_QUADS);
+        face({l,b,f},{r,b,f},{r,t,f},{l,t,f},{0,0,1},size.x,size.y,.89f);
+        face({r,b,n},{l,b,n},{l,t,n},{r,t,n},{0,0,-1},size.x,size.y,.78f);
+        face({l,b,n},{l,b,f},{l,t,f},{l,t,n},{-1,0,0},size.z,size.y,.78f);
+        face({r,b,f},{r,b,n},{r,t,n},{r,t,f},{1,0,0},size.z,size.y,.85f);
+        face({l,t,n},{l,t,f},{r,t,f},{r,t,n},{0,1,0},size.z,size.x,1.f);
+        face({l,b,f},{l,b,n},{r,b,n},{r,b,f},{0,-1,0},size.z,size.x,.62f);
+        rlEnd();rlSetTexture(0);
+        return true;
+    }
+
 private:
     struct SkyColors { Color zenith,air,horizon,below,cloud; };
     static SkyColors Palette(Biome biome) {
@@ -124,7 +146,124 @@ private:
         const auto channel=[=](unsigned char x,unsigned char y){return static_cast<unsigned char>(x+(y-x)*t+.5f);};
         return {channel(a.r,b.r),channel(a.g,b.g),channel(a.b,b.b),255};
     }
-    static Texture2D Open(const char* name) {
+    struct SkyView { Vector3 forward,right,up; Vector2 tangent; };
+    static Vector3 cross(Vector3 a,Vector3 b) {
+        return {a.y*b.z-a.z*b.y,a.z*b.x-a.x*b.z,a.x*b.y-a.y*b.x};
+    }
+    static Vector3 unit(Vector3 a,Vector3 fallback) {
+        const float d=a.x*a.x+a.y*a.y+a.z*a.z;
+        if (!(d>.000001f)) return fallback;
+        const float i=1.0f/std::sqrt(d);
+        return {a.x*i,a.y*i,a.z*i};
+    }
+    static SkyView ComputeView(const Camera3D& c,int w,int h) {
+        const Vector3 forward=unit({c.target.x-c.position.x,c.target.y-c.position.y,c.target.z-c.position.z},{0,0,1});
+        const Vector3 fallback=std::fabs(forward.y)<.98f ? Vector3{0,1,0} : Vector3{0,0,-1};
+        const Vector3 right=unit(cross(forward,c.up),unit(cross(forward,fallback),{-1,0,0}));
+        const Vector3 up=unit(cross(right,forward),fallback);
+        const float tangent=c.projection==CAMERA_ORTHOGRAPHIC ? 0:
+            std::tan(std::clamp(c.fovy,1.0f,175.0f)*.00872664626f);
+        return {forward,right,up,{tangent*float(w)/float(h),tangent}};
+    }
+
+    static void DrawSkyFallback(int w,int h,const SkyColors& p,const SkyView& v) {
+        const auto vertex=[&](float x,float y) {
+            const float dx=(2*x/w-1.0f)*v.tangent.x,dy=(1.0f-2*y/h)*v.tangent.y;
+            const Vector3 ray=unit({v.forward.x+v.right.x*dx+v.up.x*dy,
+                                   v.forward.y+v.right.y*dx+v.up.y*dy,
+                                   v.forward.z+v.right.z*dx+v.up.z*dy},v.forward);
+            const float elevation=std::asin(std::clamp(ray.y,-1.0f,1.0f));
+            const float solar=ray.x*-.57155f+ray.y*.51138f+ray.z*.64174f;
+            Color c=elevation<0 ? Mix(p.horizon,p.below,-elevation*1.25f)
+                : elevation<.36f ? Mix(p.horizon,p.air,elevation/.36f)
+                : Mix(p.air,p.zenith,(elevation-.36f)*1.20f);
+            c=Mix(c,{255,224,171,255},.42f*std::pow(std::max(solar,0.0f),31));
+            rlColor4ub(c.r,c.g,c.b,255);
+            rlVertex2f(x,y);
+        };
+        // Provides a compass-fixed gradient even on the pre-shader backend.
+        rlSetTexture(0);
+        rlBegin(RL_TRIANGLES);
+        constexpr int nx=24,ny=16;
+        for (int j=0;j<ny;++j) for (int i=0;i<nx;++i) {
+            const float x=w*float(i)/nx,z=w*float(i+1)/nx;
+            const float y=h*float(j)/ny,t=h*float(j+1)/ny;
+            vertex(x,y); vertex(x,t); vertex(z,t);
+            vertex(x,y); vertex(z,t); vertex(z,y);
+        }
+        rlEnd();
+    }
+
+    void LoadSkyShader() {
+        const auto version=rlGetVersion();
+        if (version!=RL_OPENGL_33 && version!=RL_OPENGL_43) return;
+        sky_=LoadShaderFromMemory(skyVertex_,skyFragment_);
+        if (sky_.id==rlGetShaderIdDefault()) sky_={};
+        if (!sky_.id) return;
+        const auto loc=[&](const char* n){return GetShaderLocation(sky_,n);};
+        loc_={loc("canvasSize"),loc("cameraForward"),loc("cameraRight"),loc("cameraUp"),loc("tangent"),
+              loc("zenithColor"),loc("airColor"),loc("horizonColor"),loc("belowColor"),loc("cloudColor"),
+              loc("useCloud"),loc("windTurn")};
+    }
+
+    struct SkyLoc { int size,forward,right,up,tangent,zenith,air,horizon,below,cloud,useCloud,drift; };
+    SkyLoc loc_{};
+    Shader sky_{};
+
+    static constexpr const char* skyVertex_=R"GLSL(#version 330
+in vec3 vertexPosition;
+uniform mat4 mvp;
+uniform vec2 canvasSize;
+out vec2 screenUV;
+void main() {
+    screenUV=vertexPosition.xy/canvasSize;
+    gl_Position=mvp*vec4(vertexPosition,1.0);
+}
+)GLSL";
+    static constexpr const char* skyFragment_=R"GLSL(#version 330
+in vec2 screenUV;
+out vec4 finalColor;
+uniform sampler2D texture0;
+uniform vec3 cameraForward,cameraRight,cameraUp;
+uniform vec2 tangent;
+uniform vec4 zenithColor,airColor,horizonColor,belowColor,cloudColor;
+uniform int useCloud;
+uniform float windTurn;
+const float TWO_PI=6.28318530718;
+const vec3 sunDirection=normalize(vec3(-.57,.51,.64));
+void main() {
+    vec2 p=vec2(2.0*screenUV.x-1.0,1.0-2.0*screenUV.y)*tangent;
+    vec3 ray=normalize(cameraForward+p.x*cameraRight+p.y*cameraUp);
+    float elevation=asin(clamp(ray.y,-1.0,1.0));
+    vec3 sky=mix(horizonColor.rgb,airColor.rgb,smoothstep(0.0,.38,elevation));
+    sky=mix(sky,zenithColor.rgb,smoothstep(.33,1.28,elevation));
+    sky=mix(sky,belowColor.rgb,smoothstep(0.0,.83,-elevation));
+    float solar=max(dot(ray,sunDirection),0.0);
+    float glow=.33*pow(solar,35.0)+.17*pow(solar,155.0);
+    sky=mix(sky,vec3(1,.79,.53),glow);
+    float disk=smoothstep(.99979,.99990,solar);
+    sky=mix(sky,vec3(1,.947,.795),disk);
+    if (useCloud!=0) {
+        // Use unwrapped longitude so hardware texture derivatives do not
+        // normally spike across the repeat boundary; the 180° seam uses a
+        // gradient wrapped into the same local chart as the current sample.
+        float longitude=atan(ray.x,ray.z)/TWO_PI+.5+windTurn;
+        float height=(.92-elevation)/.885;
+        vec2 uv=vec2(longitude,height);
+        vec2 gx=dFdx(uv),gy=dFdy(uv);
+        gx.x-=round(gx.x);
+        gy.x-=round(gy.x);
+        vec4 cloud=textureGrad(texture0,uv,gx,gy);
+        float mask=cloud.a*cloudColor.a*smoothstep(.035,.13,elevation)*
+                   (1.0-smoothstep(.77,.92,elevation));
+        vec3 lit=cloud.rgb*cloudColor.rgb+vec3(.11,.072,.037)*pow(solar,10.0);
+        sky=mix(sky,lit,mask);
+    }
+    finalColor=vec4(clamp(sky,0.0,1.0),1.0);
+}
+)GLSL";
+
+    static Texture2D Open(const char* name,bool terrain=false) {
         const std::string relative=std::string("assets/surfaces/")+name+".png";
         std::string file=std::string(GetApplicationDirectory())+relative;
         if (!FileExists(file.c_str())) file=relative;
@@ -133,7 +272,12 @@ private:
         if (texture.id!=0) {
             GenTextureMipmaps(&texture);
             SetTextureWrap(texture,TEXTURE_WRAP_REPEAT);
-            SetTextureFilter(texture,TEXTURE_FILTER_TRILINEAR);
+            SetTextureFilter(texture,texture.mipmaps>1 ? TEXTURE_FILTER_TRILINEAR : TEXTURE_FILTER_BILINEAR);
+            // Preserve texture detail on shallow ground-view angles and avoid
+            // narrow bands turning into a flat mip prematurely. Raylib clamps
+            // the request to the driver's limit or leaves trilinear intact.
+            if (terrain && texture.mipmaps>1 && (rlGetVersion()==RL_OPENGL_33 || rlGetVersion()==RL_OPENGL_43))
+                SetTextureFilter(texture,TEXTURE_FILTER_ANISOTROPIC_8X);
         }
         return texture;
     }

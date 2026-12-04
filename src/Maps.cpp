@@ -33,17 +33,20 @@ bool WithinWorld(Vec3 point, float limit) {
            point.z >= -limit && point.z <= limit;
 }
 
+bool OverlapsObstacle(Vec3 point, const Obstacle& obstacle, float radius) {
+    const float hx = std::fabs(obstacle.size.x) * 0.5f;
+    const float hz = std::fabs(obstacle.size.z) * 0.5f;
+    const float nearestX = std::clamp(point.x, obstacle.center.x - hx, obstacle.center.x + hx);
+    const float nearestZ = std::clamp(point.z, obstacle.center.z - hz, obstacle.center.z + hz);
+    const float dx = point.x - nearestX;
+    const float dz = point.z - nearestZ;
+    return dx * dx + dz * dz < radius * radius;
+}
+
 bool Occupied(Vec3 point, const std::vector<Obstacle>& obstacles, float radius) {
-    for (const auto& obstacle : obstacles) {
-        const float hx = std::fabs(obstacle.size.x) * 0.5f;
-        const float hz = std::fabs(obstacle.size.z) * 0.5f;
-        const float nearestX = std::clamp(point.x, obstacle.center.x - hx, obstacle.center.x + hx);
-        const float nearestZ = std::clamp(point.z, obstacle.center.z - hz, obstacle.center.z + hz);
-        const float dx = point.x - nearestX;
-        const float dz = point.z - nearestZ;
-        if (dx * dx + dz * dz < radius * radius) return true;
-    }
-    return false;
+    return std::any_of(obstacles.begin(),obstacles.end(),[&](const Obstacle& obstacle) {
+        return OverlapsObstacle(point,obstacle,radius);
+    });
 }
 
 // Liang-Barsky slab test against an AABB expanded by the character radius.
@@ -92,17 +95,36 @@ struct Grid {
     float minCoordinate;
     float step;
     std::vector<unsigned char> blocked;
+    std::vector<unsigned char> nearCover;
 
     explicit Grid(float worldLimit, const std::vector<Obstacle>& obstacles, float radius)
         : width(std::max(2, static_cast<int>(std::ceil(2.0f * worldLimit / kGridCellSize)))),
           minCoordinate(-worldLimit), step(2.0f * worldLimit / width),
-          blocked(static_cast<size_t>(width * width), 0) {
-        for (int z = 0; z < width; ++z) {
-            for (int x = 0; x < width; ++x) {
-                const Vec3 point = Center(x, z);
-                blocked[static_cast<size_t>(z * width + x)] = Occupied(point, obstacles, radius);
+          blocked(static_cast<size_t>(width * width), 0),
+          nearCover(static_cast<size_t>(width * width), 0) {
+        // Stamp each obstacle's small neighborhood instead of checking every
+        // obstacle against every cell of a potentially large map.
+        for (const auto& obstacle : obstacles) {
+            if (!FiniteXZ(obstacle.center) || !FiniteXZ(obstacle.size)) continue;
+            const float dx = std::fabs(obstacle.size.x)*.5f+radius+step;
+            const float dz = std::fabs(obstacle.size.z)*.5f+radius+step;
+            const int minX=CoordinateToIndex(obstacle.center.x-dx);
+            const int maxX=CoordinateToIndex(obstacle.center.x+dx);
+            const int minZ=CoordinateToIndex(obstacle.center.z-dz);
+            const int maxZ=CoordinateToIndex(obstacle.center.z+dz);
+            for (int z=minZ; z<=maxZ; ++z) {
+                for (int x=minX; x<=maxX; ++x) {
+                    const auto i=static_cast<size_t>(z*width+x);
+                    nearCover[i]=1;
+                    if (!blocked[i]) blocked[i]=OverlapsObstacle(Center(x,z),obstacle,radius);
+                }
             }
         }
+    }
+
+    float Heuristic(int from,int to) const {
+        const int dx=std::abs(from%width-to%width),dz=std::abs(from/width-to/width);
+        return (std::max(dx,dz)+.41421356237f*std::min(dx,dz))*step;
     }
 
     int CoordinateToIndex(float coordinate) const {
@@ -143,12 +165,19 @@ struct Grid {
     }
 };
 
+void ExtendOppositeSectors(MapPreset& map, const std::vector<Obstacle>& northWest) {
+    for (const auto& box : northWest) {
+        map.obstacles.push_back(box);
+        map.obstacles.push_back({{-box.center.x,box.center.y,-box.center.z},box.size});
+    }
+}
+
 MapPreset GraniteDivide() {
     MapPreset map;
     map.name = "Granite Divide";
-    map.halfSize = 50.0f;
-    map.blueSpawn = {0, 0, -41};
-    map.redSpawn = {0, 0, 41};
+    map.halfSize = 76.0f;
+    map.blueSpawn = {0, 0, -63};
+    map.redSpawn = {0, 0, 63};
     map.obstacles = {
         {{-19, 2, -28}, {10, 4, 5}}, {{19, 2, -28}, {10, 4, 5}},
         {{-19, 2, 28}, {10, 4, 5}}, {{19, 2, 28}, {10, 4, 5}},
@@ -157,12 +186,23 @@ MapPreset GraniteDivide() {
         {{-26, 1.3f, 11}, {6, 2.6f, 6}}, {{26, 1.3f, -11}, {6, 2.6f, 6}},
         {{-6, 1.2f, 2}, {4, 2.4f, 4}}, {{6, 1.2f, -2}, {4, 2.4f, 4}}
     };
+    // The quarried ridge and the service compound each offer an outer route
+    // and a second gap back to the original town.
+    ExtendOppositeSectors(map,{
+        {{-61,2.1f, 35},{8,4.2f,16}}, {{-43,2.0f, 29},{13,4,7}},
+        {{-42,1.3f, 52},{7,2.6f,11}}, {{-58,1.2f, 55},{12,2.4f,5}},
+        {{-55,1.0f, -3},{5,2,11}}, {{-36,2.0f, 7},{8,4,7}},
+        {{-23,1.2f, 49},{7,2.4f,7}}, {{14,1.8f, 55},{9,3.6f,8}},
+        {{-37,1.0f,-43},{8,2,5}}
+    });
     map.controlPoints = {
-        {"South Station", {0, 0, -32}, 9, 0},
-        {"West Terrace", {-29, 0, -5}, 9, -1},
+        {"South Station", {0, 0, -51}, 10, 0},
+        {"West Terrace", {-43, 0, -5}, 10, -1},
         {"Memorial Court", {0, 0, 0}, 9, -1},
-        {"East Terrace", {29, 0, 5}, 9, -1},
-        {"North Station", {0, 0, 32}, 9, 1}
+        {"East Terrace", {43, 0, 5}, 10, -1},
+        {"North Station", {0, 0, 51}, 10, 1},
+        {"West Quarry", {-51,0,42}, 10,-1},
+        {"East Service Yard", {51,0,-42}, 10,-1}
     };
     return map;
 }
@@ -170,9 +210,9 @@ MapPreset GraniteDivide() {
 MapPreset TidalCauseway() {
     MapPreset map;
     map.name = "Tidal Causeway";
-    map.halfSize = 58.0f;
-    map.blueSpawn = {-43, 0, -42};
-    map.redSpawn = {43, 0, 42};
+    map.halfSize = 87.0f;
+    map.blueSpawn = {-63, 0, -63};
+    map.redSpawn = {63, 0, 63};
     map.hasWater = true;
     // Broad piers and offset bulkheads create long lines of cover in a
     // diagonal layout, rather than the paired town blocks of Granite Divide.
@@ -184,12 +224,23 @@ MapPreset TidalCauseway() {
         {{-36, 1.8f, 28}, {7, 3.6f, 10}}, {{36, 1.8f, -28}, {7, 3.6f, 10}},
         {{-4, 1.1f, 7}, {7, 2.2f, 3}}, {{4, 1.1f, -7}, {7, 2.2f, 3}}
     };
+    // Two annexes turn the edge route into a chain of connected dock bays
+    // instead of an uninterrupted lane around the causeway.
+    ExtendOppositeSectors(map,{
+        {{-67,1.6f,35},{4,3.2f,18}}, {{-51,1.5f,32},{12,3,4}},
+        {{-52,1.5f,56},{4,3,14}}, {{-66,1.4f,59},{11,2.8f,4}},
+        {{-70,1.2f, 4},{13,2.4f,4}}, {{-54,1.3f,12},{4,2.6f,11}},
+        {{-40,1.5f,-51},{13,3,4}}, {{-70,1.2f,-41},{4,2.4f,10}},
+        {{-32,1.8f,-66},{11,3.6f,7}}
+    });
     map.controlPoints = {
-        {"Blue Landing", {-40, 0, -32}, 9, 0},
-        {"Western Jetty", {-29, 0, 13}, 9, -1},
-        {"Signal Island", {0, 0, 0}, 10, -1},
-        {"Eastern Jetty", {29, 0, -13}, 9, -1},
-        {"Red Landing", {40, 0, 32}, 9, 1}
+        {"Blue Landing", {-59,0,-51}, 11, 0},
+        {"Western Jetty", {-43,0,15}, 10, -1},
+        {"Signal Island", {0,0,0}, 10, -1},
+        {"Eastern Jetty", {43,0,-15}, 10, -1},
+        {"Red Landing", {59,0,51}, 11, 1},
+        {"West Dry Dock", {-58,0,46}, 10, -1},
+        {"East Container Berth", {58,0,-46}, 10, -1}
     };
     return map;
 }
@@ -197,9 +248,9 @@ MapPreset TidalCauseway() {
 MapPreset IronJunction() {
     MapPreset map;
     map.name = "Iron Junction";
-    map.halfSize = 54.0f;
-    map.blueSpawn = {0, 0, -44};
-    map.redSpawn = {0, 0, 44};
+    map.halfSize = 82.0f;
+    map.blueSpawn = {0, 0, -68};
+    map.redSpawn = {0, 0, 68};
     map.railYard = true;
     // Open tracks in the center; offset freight cars define two side lanes.
     map.obstacles = {
@@ -211,12 +262,23 @@ MapPreset IronJunction() {
         {{-14, 1.0f, -3}, {4, 2, 5}}, {{14, 1.0f, 3}, {4, 2, 5}},
         {{-12, 1.5f, -36}, {5, 3, 5}}, {{12, 1.5f, 36}, {5, 3, 5}}
     };
+    // Outer freight terminals flank the original switchyard. New boxcars
+    // stay on the main rail centrelines so the set matches the layout.
+    ExtendOppositeSectors(map,{
+        {{-8,1.5f, -56},{4,3,14}}, {{8,1.5f,-45},{4,3,12}},
+        {{-55,2.0f,31},{12,4,7}}, {{-64,1.0f,46},{4,2,13}},
+        {{-51,2.0f,57},{9,4,10}}, {{-42,1.0f,43},{5,2,7}},
+        {{-58,1.0f,-9},{4,2,12}}, {{-43,2.0f,-25},{8,4,11}},
+        {{-22,1.2f,49},{7,2.4f,6}}, {{20,1.5f,60},{8,3,6}}
+    });
     map.controlPoints = {
-        {"South Depot", {0, 0, -35}, 8, 0},
-        {"West Platform", {-29, 0, 0}, 8, -1},
-        {"Switchyard", {0, 0, 0}, 9, -1},
-        {"East Platform", {29, 0, 0}, 8, -1},
-        {"North Depot", {0, 0, 35}, 8, 1}
+        {"South Depot", {0,0,-55}, 10, 0},
+        {"West Platform", {-41,0,0}, 10, -1},
+        {"Switchyard", {0,0,0}, 9, -1},
+        {"East Platform", {41,0,0}, 10, -1},
+        {"North Depot", {0,0,55}, 10, 1},
+        {"West Freight Terminal", {-52,0,45}, 10, -1},
+        {"East Sorting Yard", {52,0,-45}, 10, -1}
     };
     return map;
 }
@@ -267,7 +329,7 @@ Vec3 NavigateTowards(Vec3 start, Vec3 goal, const std::vector<Obstacle>& obstacl
     };
     std::priority_queue<QueueEntry, std::vector<QueueEntry>, std::greater<QueueEntry>> open;
     distance[static_cast<size_t>(source)] = 0.0f;
-    open.push({DistanceXZ(grid.Center(source), grid.Center(destination)), source});
+    open.push({grid.Heuristic(source,destination),source});
 
     const int offsets[8][2] = {
         {-1, 0}, {1, 0}, {0, -1}, {0, 1},
@@ -279,7 +341,7 @@ Vec3 NavigateTowards(Vec3 start, Vec3 goal, const std::vector<Obstacle>& obstacl
         open.pop();
         const Vec3 center = grid.Center(current.index);
         if (current.priority > distance[static_cast<size_t>(current.index)] +
-                                   DistanceXZ(center, grid.Center(destination)) + 0.0001f) continue;
+                                   grid.Heuristic(current.index,destination) + 0.0005f) continue;
         if (current.index == destination) { found = true; break; }
 
         const int currentX = current.index % grid.width;
@@ -294,13 +356,14 @@ Vec3 NavigateTowards(Vec3 start, Vec3 goal, const std::vector<Obstacle>& obstacl
                 if (grid.blocked[static_cast<size_t>(currentZ * grid.width + x)] ||
                     grid.blocked[static_cast<size_t>(z * grid.width + currentX)]) continue;
             }
-            const Vec3 next = grid.Center(neighbor);
-            if (!SegmentClear(center, next, obstacles, worldLimit, radius)) continue;
-            const float candidate = distance[static_cast<size_t>(current.index)] + DistanceXZ(center, next);
+            if (grid.nearCover[static_cast<size_t>(current.index)] &&
+                !SegmentClear(center,grid.Center(neighbor),obstacles,worldLimit,radius)) continue;
+            const float edge=offset[0] && offset[1] ? grid.step*1.41421356237f : grid.step;
+            const float candidate = distance[static_cast<size_t>(current.index)] + edge;
             if (candidate >= distance[static_cast<size_t>(neighbor)] - 0.00001f) continue;
             distance[static_cast<size_t>(neighbor)] = candidate;
             parent[static_cast<size_t>(neighbor)] = current.index;
-            open.push({candidate + DistanceXZ(next, grid.Center(destination)), neighbor});
+            open.push({candidate + grid.Heuristic(neighbor,destination), neighbor});
         }
     }
     if (!found) return {};

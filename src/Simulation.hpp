@@ -68,6 +68,11 @@ struct BotState {
     int weaponIndex=0;
     int ammo=0;
     float botReload=0;
+    float awarenessCooldown=0, reactionTime=0;
+    int trackedEnemy=-1; // -2: player, -1: none, nonnegative: bot index
+    int pursuedEnemy=-1;
+    unsigned objectiveSlot=0;
+    Vec3 navigationGoal{};
 };
 
 struct ScoreState {
@@ -114,6 +119,7 @@ public:
 
     void Tick(float seconds);
     void MovePlayer(Vec3 delta);
+    void SetPlayerBodyEnabled(bool enabled) { playerBodyEnabled_=enabled; }
     bool CanOccupy(float x,float z) const;
     void SetPlayerPosition(Vec3 location);
     void SetPlayerElevation(float metersAboveGround);
@@ -125,6 +131,7 @@ public:
     WeaponOptions OptionsFor(int index) const;
     void EquipOptions(WeaponOptions options);
     void SetTeamObjective(Team team, Vec3 location);
+    void SetTeamObjectives(Team team, const std::vector<Vec3>& locations);
     void ClearTeamObjective(Team team);
     int CommandSquad(Vec3 location, float maxRadius = 25.0f, int maxFollowers = 4);
     void ClearSquadOrders();
@@ -159,13 +166,15 @@ private:
     std::vector<ProjectileState> projectiles_;
     std::vector<ExplosionState> explosions_;
     Vec3 respawnPoint_{0.0f, 1.65f, -32.0f};
-    std::array<Vec3, 2> teamObjectives_{};
-    std::array<bool, 2> hasTeamObjective_{{false, false}};
+    std::array<std::array<Vec3,3>,2> teamObjectives_{};
+    std::array<unsigned,2> teamObjectiveCounts_{};
     unsigned int shotCounter_ = 0;
     float simulationTime_ = 0.0f;
+    bool playerBodyEnabled_=true;
 
     bool Collides(float x, float z, float radius) const;
-    Vec3 TryMove(Vec3 position, Vec3 delta, float radius) const;
+    Vec3 TryMove(Vec3 position, Vec3 delta, float radius, int bodyActor) const;
+    bool BodyBlocks(Vec3 from, Vec3 to, float radius, int bodyActor) const;
     float NearestCoverHit(Vec3 origin, Vec3 direction, float limit) const;
     void TickSmall(float dt);
     void TickProjectiles(float dt);
