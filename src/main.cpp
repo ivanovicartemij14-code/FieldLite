@@ -6,6 +6,8 @@
 #include "VisualPipeline.hpp"
 #include "WorldVfx.hpp"
 #include "WorldAtmosphere.hpp"
+#include "SunShadows.hpp"
+#include "WaterReflection.hpp"
 #include "raymath.h"
 #include "StartupError.hpp"
 #include "Maps.hpp"
@@ -386,6 +388,9 @@ struct GameSession {
 };
 
 flart::WorldAtmosphere gAtmosphere;
+flart::WaterReflection gWater;
+f::SunShadows gSun;
+constexpr float kSeaHeight=-.29f;
 
 bool InView(const Camera3D& camera,Vector3 position,float extent,float aspect) {
     Vector3 d=Vector3Subtract(position,camera.position);
@@ -494,7 +499,7 @@ struct ImportedAssets {
         if (!enabled) return false;
         const auto it = items.find(key);
         if (it == items.end()) return false;
-        DrawModel(it->second.model, position, 1.0f, WHITE);
+        gSun.DrawModelLit(it->second.model,position,1.0f,WHITE);
         return true;
     }
     bool DrawFitted(const char* key, Vector3 position, Vector3 size, float yaw = 0.0f,
@@ -512,7 +517,7 @@ struct ImportedAssets {
         rlRotatef(yaw, 0, 1, 0);
         rlScalef(size.x/extent.x, size.y/extent.y, size.z/extent.z);
         rlTranslatef(-(b.min.x+b.max.x)*0.5f, -b.min.y, -(b.min.z+b.max.z)*0.5f);
-        DrawModel(asset.model, {0,0,0}, 1.0f, tint);
+        gSun.DrawModelLit(asset.model,{0,0,0},1.0f,tint);
         rlPopMatrix();
         return true;
     }
@@ -532,7 +537,7 @@ struct ImportedAssets {
         rlRotatef(yawDegrees, 0, 1, 0);
         rlScalef(scale, scale, scale);
         rlTranslatef(-(box.min.x+box.max.x)*0.5f, -box.min.y, -(box.min.z+box.max.z)*0.5f);
-        DrawModel(model, {0,0,0}, 1.0f, tint);
+        gSun.DrawModelLit(model,{0,0,0},1.0f,tint);
         rlPopMatrix();
         return true;
     }
@@ -584,26 +589,38 @@ bool DrawImportedCover(const f::Obstacle& o, bool coast) {
     return FitScenery("factory-crate",o,o.center.x<0 ? 0 : 90,{207,204,192,255});
 }
 
-void DrawCoastDressing(float h, f::SceneDetail detail) {
+void DrawCoastDressing(float h,f::SceneDetail detail,double clock=0,bool geometryOnly=false) {
     const Vector3 tugSize{4.7f,5.6f,10.6f};
-    gImportedAssets.DrawFitted("tidal-tug",{-31,-.34f,-h-9},tugSize,90,{234,221,202,255});
-    gImportedAssets.DrawFitted("tidal-ship",{35,-.67f,h+11},{7.4f,7.8f,26},90,{216,222,215,255});
+    const float t=float(clock);
+    gImportedAssets.DrawFitted("tidal-tug",{-31+.9f*std::sin(t*.19f),-.34f+.09f*std::sin(t*.71f),-h-9},
+                               tugSize,90,{234,221,202,255});
+    gImportedAssets.DrawFitted("tidal-ship",{35,-.67f+.05f*std::sin(t*.42f),h+11},
+                               {7.4f,7.8f,26},90,{216,222,215,255});
     for (float direction : {-1.0f,1.0f}) {
         // Painted aprons sit within existing flat ground; offshore docks remain decorative.
-        if (!gAtmosphere.DrawGround(flart::Surface::Concrete,{direction*33,-.082f,direction*(h-5.0f)},
-                                     {30,8.5f},8,{226,221,202,255}))
-            DrawCube({direction*33,-.105f,direction*(h-5.0f)},30,.045f,8.5f,{122,129,124,255});
-        DrawCube({direction*33,-.070f,direction*(h-.78f)},30,.022f,.46f,{174,162,129,255});
+        if (!geometryOnly) {
+            if (!gAtmosphere.DrawGround(flart::Surface::Concrete,{direction*33,-.082f,direction*(h-5.0f)},
+                                         {30,8.5f},8,{226,221,202,255}))
+                DrawCube({direction*33,-.105f,direction*(h-5.0f)},30,.045f,8.5f,{122,129,124,255});
+            DrawCube({direction*33,-.070f,direction*(h-.78f)},30,.022f,.46f,{174,162,129,255});
+        }
         for (int i=0; i<3; ++i) {
             gImportedAssets.DrawFitted("tidal-dock",{direction*(27.0f+5.5f*i),-1.6f,direction*(h+1.9f)},
                                        {5.4f,1.65f,7.3f},0,{207,193,170,255});
         }
-        gImportedAssets.DrawFitted("tidal-buoy",{direction*41,-.52f,-direction*(h+7)},
-                                   {1.05f,2.1f,1.05f});
+        gImportedAssets.DrawFitted("tidal-buoy",{direction*41,-.52f+.12f*std::sin(t*1.35f+direction),
+                                                -direction*(h+7)},{1.05f,2.1f,1.05f});
         gImportedAssets.DrawFitted("tidal-rock",{direction*(h+2.7f),-.45f,-direction*24},
                                    {11,3.8f,7.8f},0,{214,221,209,255});
     }
-    if (detail != f::SceneDetail::Low) {
+    for (float side : {-1.0f,1.0f}) {
+        for (int i=0;i<3;++i) {
+            const float x=side*(21.0f+8.5f*i), z=side*(h+2.7f);
+            DrawCylinder({x,.35f,z},.12f,.18f,1.4f,6,{71,82,82,255});
+            DrawSphereEx({x,1.78f,z},.14f,6,5,i%2?Color{249,181,99,255}:Color{210,234,225,255});
+        }
+    }
+    if (!geometryOnly && detail != f::SceneDetail::Low) {
         for (int i=0; i<50; ++i) {
             const float edge= (i&1)?1.0f:-1.0f;
             const float x=std::sin(i*7.42f)*h*1.14f;
@@ -682,11 +699,28 @@ bool DrawRailProp(const f::Obstacle& obstacle) {
     return FitScenery(key,obstacle,z < 0 ? 180.0f : 0.0f);
 }
 
-void DrawRailSky(int w, int h) {
-    DrawRectangleGradientV(0,0,w,h,{103,153,176,255},{231,214,177,255});
+void DrawArenaCover(const f::Obstacle& obstacle,bool coast,bool rail,bool trim) {
+        if (rail ? DrawRailProp(obstacle) : DrawImportedCover(obstacle,coast)) return;
+        const float x=obstacle.center.x,z=obstacle.center.z;
+        const bool small=obstacle.size.y<3.0f;
+        const bool freight=rail && std::fabs(x)<11.0f;
+        const Color wall=freight?Color{154,83,55,255}:coast?Color{160,158,149,255}:Color{141,145,147,255};
+        DrawCubeV(V(obstacle.center),V(obstacle.size),small?Tint(wall,.73f):wall);
+        if (!small && !freight && trim) {
+            const float front=z+obstacle.size.z*.5f+.013f;
+            DrawCube({x,1.15f,front},1.5f,2.2f,.028f,{78,93,107,255});
+        }
+}
+void DrawWaterSurface(float half,const Camera3D* camera,double clock,bool reflected) {
+    const Vector2 ocean{half*4.6f,half*4.6f};
+    if (!(reflected && camera && gWater.Draw({0,kSeaHeight,0},ocean,
+                  GetScreenWidth(),GetScreenHeight(),*camera,clock)) &&
+        !gAtmosphere.DrawGround(flart::Surface::Water,{0,kSeaHeight,0},ocean,11,WHITE,clock))
+        DrawPlane({0,kSeaHeight,0},ocean,{76,139,152,255});
 }
 
-void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* camera=nullptr,double clock=0) {
+void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* camera=nullptr,
+               double clock=0,bool seaAlreadyDrawn=false) {
     const auto budget = f::BudgetFor(detail);
     const bool coast = game.map.hasWater;
     const bool rail = game.map.railYard;
@@ -695,10 +729,8 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
                                          {0,-.14f,0},{half*2,half*2},coast?11:9))
         DrawPlane({0,-.14f,0},{half*2,half*2},coast?Color{162,158,126,255}:Color{106,143,101,255});
     if (coast) {
-        if (!gAtmosphere.DrawGround(flart::Surface::Water,{0,-.29f,0},{half*4.6f,half*4.6f},
-                                     11,WHITE,clock))
-            DrawPlane({0,-.29f,0},{half*4.6f,half*4.6f},{76,139,152,255});
-        DrawCoastDressing(half,detail);
+        if (!seaAlreadyDrawn) DrawWaterSurface(half,camera,clock,false);
+        DrawCoastDressing(half,detail,clock);
         DrawCube({0, -0.12f, 0}, half*1.72f, 0.04f, half*1.72f, {178, 169, 133, 255});
         DrawCube({0, -0.10f, 0}, 11.5f, 0.05f, half*1.85f, {142, 147, 138, 255});
         DrawCube({0, -0.10f, 0}, half*1.85f, 0.05f, 12.0f, {143, 149, 140, 255});
@@ -719,26 +751,9 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
         }
     }
     const float aspect=float(GetScreenWidth())/std::max(1,GetScreenHeight());
-    for (const auto& obstacle : game.sim.Obstacles()) {
+    for (const auto& obstacle:game.sim.Obstacles()) {
         if (camera && !InView(*camera,V(obstacle.center),f::Length(obstacle.size)*.55f,aspect)) continue;
-        if (rail ? DrawRailProp(obstacle) : DrawImportedCover(obstacle,coast)) continue;
-        const float x = obstacle.center.x, z = obstacle.center.z;
-        const bool small = obstacle.size.y < 3.0f;
-        const bool freight = rail && std::fabs(x) < 11.0f;
-        const Color wall = freight ? Color{154, 83, 55, 255}
-            : coast ? Color{160, 158, 149, 255} : Color{141, 145, 147, 255};
-        DrawCubeV(V(obstacle.center), V(obstacle.size), small ? Tint(wall, 0.73f) : wall);
-        DrawCube({x, obstacle.center.y+obstacle.size.y*0.5f+0.055f, z},
-                 obstacle.size.x+0.18f, 0.11f, obstacle.size.z+0.18f,
-                 {85, 92, 96, 255});
-        if (!small && !freight && budget.buildingTrim) {
-            const float front = z+obstacle.size.z*0.5f+0.013f;
-            DrawCube({x, 1.15f, front}, 1.5f, 2.2f, 0.028f, {78, 93, 107, 255});
-            DrawCube({x-obstacle.size.x*0.27f, 2.75f, front}, 0.8f, 0.75f, 0.035f,
-                     {78, 111, 124, 255});
-            DrawCube({x+obstacle.size.x*0.27f, 2.75f, front}, 0.8f, 0.75f, 0.035f,
-                     {78, 111, 124, 255});
-        }
+        DrawArenaCover(obstacle,coast,rail,budget.buildingTrim);
     }
     for (int i = 0; i < budget.treeSamples; ++i) {
         const float x = std::sin(i*8.912f)*half*0.95f;
@@ -769,7 +784,7 @@ void DrawArena(const GameSession& game,f::SceneDetail detail,const Camera3D* cam
             DrawPineTree({x, 0, z}, 0.70f+(i%5)*0.12f);
     }
     if (!rail && !coast && detail != f::SceneDetail::Low) {
-        for (int i=0; i<budget.scenerySamples/3; ++i) {
+        for (unsigned i=0; i<budget.scenerySamples/3; ++i) {
             const float x=std::sin(i*13.9f)*half*.96f;
             const float z=std::cos(i*8.14f)*half*.94f;
             if (std::fabs(x)<12 || std::fabs(z)<8 ||
@@ -1336,6 +1351,83 @@ void DrawMenuHeader(const char* title, const char* subtitle, int x, int y) {
 
 } // namespace
 
+namespace {
+
+void PrepareReflectedScene(const GameSession& game,const Camera3D& camera,int w,int h,double clock,int preset=3) {
+    if (!gWater.Begin(w,h,camera,kSeaHeight,preset>=3?.50f:.36f)) return;
+    ClearBackground({127,162,165,255});
+    gAtmosphere.DrawSky(gWater.Width(),gWater.Height(),flart::Biome::Tidal,gWater.Camera(),clock,true);
+    gWater.BeginScene();
+    const float half=game.map.halfSize;
+    DrawCoastDressing(half,f::SceneDetail::Medium,clock,true);
+    // Only the coast props reasonably close to the visible reflective edge.
+    for (const auto& obstacle:game.sim.Obstacles()) {
+        if (std::max(std::fabs(obstacle.center.x),std::fabs(obstacle.center.z))>half*.31f)
+            DrawArenaCover(obstacle,true,false,false);
+    }
+    gWater.End();
+}
+
+struct SunRefresh {
+    Vector3 focus{};
+    double stamp=-10;
+    int preset=0;
+};
+SunRefresh sunRefresh;
+
+void PrepareSunMap(const GameSession& game,const Camera3D& camera,int preset,
+                   const std::vector<TroopMotion>& motion,double clock) {
+    const auto& map=game.map;
+    const Vector3 d=Vector3Normalize(Vector3Subtract(camera.target,camera.position));
+    const Vector3 focus{std::clamp(camera.position.x+d.x*15,-map.halfSize,map.halfSize),1,
+                        std::clamp(camera.position.z+d.z*15,-map.halfSize,map.halfSize)};
+    const double interval=preset>=3 ? 1.0/28.0 : 1.0/22.0;
+    if (gSun.HasMap() && sunRefresh.preset==preset && clock>=sunRefresh.stamp &&
+        clock-sunRefresh.stamp<interval && Vector3DistanceSqr(focus,sunRefresh.focus)<2.2f*2.2f) return;
+    if (!gSun.BeginShadowMap(focus,preset)) return;
+    sunRefresh={focus,clock,preset};
+    for (const auto& obstacle:game.sim.Obstacles())
+        if (Vector3DistanceSqr(V(obstacle.center),focus)<69.0f*69.0f)
+            DrawArenaCover(obstacle,map.hasWater,map.railYard,false);
+    if (map.hasWater) DrawCoastDressing(map.halfSize,f::SceneDetail::Low,clock,true);
+    if (map.railYard) {
+        gImportedAssets.DrawFitted("gantry",{-50,-.14f,map.halfSize+8},{23,13,5});
+        gImportedAssets.DrawFitted("gantry",{50,-.14f,-map.halfSize-8},{23,13,5},180);
+    }
+    if (!map.hasWater) {
+        const auto budget=f::BudgetFor(f::PresetFromIndex(preset));
+        for (int i=0;i<budget.treeSamples;++i) {
+            const float x=std::sin(i*8.912f)*map.halfSize*.95f;
+            const float z=std::cos(i*4.667f)*map.halfSize*.95f;
+            if (map.railYard ? (std::fabs(x)<map.halfSize*.80f && std::fabs(z)<map.halfSize*.83f)
+                : (std::fabs(x)<15.0f && std::fabs(z)<15.0f)) continue;
+            if (PointBlocked({x,0,z},map.obstacles) ||
+                Vector3DistanceSqr({x,2,z},focus)>57.0f*57.0f) continue;
+            if (!map.railYard)
+                gImportedAssets.Draw(i%2==0?"granite-tree":"granite-tree-tall",{x,0,z},i*43.0f,
+                    4.2f+(i%5)*.5f,WHITE,1.4f*std::sin(float(clock)*1.38f+i*.65f));
+            else DrawCylinder({x,.5f,z},.05f,1.08f,3.8f,6,WHITE);
+        }
+    }
+    for (const auto& v:game.vehicles)
+        if (Vector3DistanceSqr(V(v.position),focus)<43.0f*43.0f) DrawVehicle(v,clock);
+    const auto& bots=game.sim.Bots();
+    for (size_t i=0;i<bots.size();++i) {
+        const auto& bot=bots[i];
+        const Vector3 p=V(bot.position);
+        if (Vector3DistanceSqr(p,focus)>41.0f*41.0f || bot.health<=0) continue;
+        if (preset==3 && i<motion.size() && Vector3DistanceSqr(p,camera.position)<19.0f*19.0f)
+            DrawImportedSoldier(bot,clock,motion[i]);
+        else {
+            DrawCapsule({p.x,.35f,p.z},{p.x,1.51f,p.z},.23f,4,2,WHITE);
+            DrawSphereEx({p.x,1.75f,p.z},.26f,5,4,WHITE);
+        }
+    }
+    gSun.EndShadowMap();
+}
+
+} // namespace
+
 int main() {
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
     InitWindow(1600, 900, "FieldLite - Combined Arms / C++");
@@ -1349,6 +1441,8 @@ int main() {
     f::VisualPipeline visual;
     visual.Init();
     gAtmosphere.Load();
+    gSun.Init();
+    gSun.SetSunDirection({-.57f,.51f,.64f});
     f::WorldVfx vfx;
     float dustTick=0;
     SetWindowMinSize(1280, 720);
@@ -1366,7 +1460,8 @@ int main() {
     int spawnFlag = 0;
     int mouseSensitivity = 6;
     int fieldOfView = 76;
-    f::SceneDetail sceneDetail = f::LoadGraphicsPreset();
+    auto graphics=f::LoadGraphicsPreferences();
+    auto& sceneDetail=graphics.detail;
     f::MatchMode gameMode = f::MatchMode::Battle;
     std::unique_ptr<GameSession> session;
     std::vector<TroopMotion> troopMotion;
@@ -1387,6 +1482,7 @@ int main() {
         troopMotion.assign(session->sim.Bots().size(), {});
         troopClock = 0.0;
         vfx.Reset();
+        sunRefresh={};
         dustTick=0;
         yaw = pitch = jumpHeight = verticalSpeed = tracerTime = hitmarkerTime = 0.0f;
 
@@ -1617,6 +1713,12 @@ int main() {
                                                                :Color{153,175,161,255},
                                  map.hasWater?.006f:.0038f,camera.fovy);
         }
+        const bool doSun=drawWorld && graphics.sunShadows && preset>=2;
+        const bool doReflect=drawWorld && graphics.waterReflections && preset>=2 &&
+                             session->map.hasWater && camera.position.y>kSeaHeight;
+        if (doReflect) PrepareReflectedScene(*session,camera,w,h,troopClock,preset);
+        if (!doSun) sunRefresh={};
+        if (doSun) PrepareSunMap(*session,camera,preset,troopMotion,troopClock);
         const bool buffered=drawWorld && visual.Begin(w,h,preset);
         if (!buffered) BeginDrawing();
         if (drawWorld) {
@@ -1628,7 +1730,10 @@ int main() {
                                 camera,GetTime(),preset>0);
             BeginMode3D(camera);
             const float aspect=float(w)/std::max(1,h);
-            DrawArena(game,sceneDetail,&camera,GetTime());
+            // The reflective material uses its own shader; keep it outside the sun receiver pass.
+            if (game.map.hasWater) DrawWaterSurface(game.map.halfSize,&camera,troopClock,doReflect);
+            const bool sunActive=doSun && gSun.BeginReceivers();
+            DrawArena(game,sceneDetail,&camera,troopClock,game.map.hasWater);
             if (f::BudgetFor(sceneDetail).softContact) {
                 for (const auto& obstacle:game.map.obstacles) {
                     const auto p=V(obstacle.center);
@@ -1669,6 +1774,7 @@ int main() {
                     DrawSphereEx({center.x,1.62f,center.z},.26f,5,4,team);
                 } else if (!DrawImportedSoldier(bot,troopClock,motion)) DrawSoldier(bot,troopClock);
             }
+            if (sunActive) gSun.EndReceivers();
             DrawProjectiles(game);
             vfx.Draw(camera,preset);
             EndMode3D();
@@ -1821,7 +1927,7 @@ int main() {
         }
         if (screen == Screen::Settings) {
             DrawMenuHeader("SETTINGS", "Mouse, field of view and graphics detail", pageX, h/2-275);
-            Panel({static_cast<float>(pageX), h/2-143.0f, 660, 420});
+            Panel({static_cast<float>(pageX),h/2-143.0f,660,465});
             SmallLabel("FIELD OF VIEW", pageX+35, h/2-110, 23, kWhite);
             DrawText(TextFormat("%d", fieldOfView), pageX+297, h/2-58, 30, kGold);
             if (UiButton({static_cast<float>(pageX+33), h/2-61.0f, 70, 57}, "-", false, 28))
@@ -1838,18 +1944,28 @@ int main() {
             static constexpr std::array<const char*,4> descriptions{
                 "Direct render, short detail range, fewer particles",
                 "Edge smoothing and color grading",
-                "Ambient occlusion, bloom and atmospheric depth",
-                "HDR when supported, extended detail and effects"};
+                "Sun/Water optional, SSAO, bloom and haze",
+                "Sun/Water optional, HDR and extended detail"};
             const int active=f::PresetIndex(sceneDetail);
             SmallLabel(TextFormat("GRAPHICS  /  %s",names[active]),pageX+35,h/2+154,20,kWhite);
             for (int i=0; i<4; ++i) {
                 if (UiButton({float(pageX+34+i*149),h/2+192.0f,141,50},names[i],active==i,20)) {
                     sceneDetail=f::PresetFromIndex(i);
-                    f::SaveGraphicsPreset(sceneDetail);
+                    f::SaveGraphicsPreferences(graphics);
                 }
             }
-            SmallLabel(descriptions[f::PresetIndex(sceneDetail)],pageX+35,h/2+250,16,kMuted);
-            if (UiButton({static_cast<float>(pageX), h/2+290.0f, 660, 56}, "BACK", true, 26))
+            SmallLabel(descriptions[f::PresetIndex(sceneDetail)],pageX+35,h/2+249,15,kMuted);
+            if (UiButton({float(pageX+34),h/2+274.0f,284,38},
+                         graphics.sunShadows?"SUN SHADOWS: ON":"SUN SHADOWS: OFF",graphics.sunShadows,16)) {
+                graphics.sunShadows=!graphics.sunShadows;
+                f::SaveGraphicsPreferences(graphics);
+            }
+            if (UiButton({float(pageX+329),h/2+274.0f,291,38},
+                         graphics.waterReflections?"WATER REFLECTIONS: ON":"WATER REFLECTIONS: OFF",graphics.waterReflections,15)) {
+                graphics.waterReflections=!graphics.waterReflections;
+                f::SaveGraphicsPreferences(graphics);
+            }
+            if (UiButton({float(pageX),h/2+331.0f,660,46},"BACK",true,24))
                 screen = settingsReturn;
         }
         if (screen == Screen::Results && session) {
@@ -1917,6 +2033,8 @@ int main() {
     if (cursorDisabled) EnableCursor();
     visual.Unload();
     gAtmosphere.Unload();
+    gSun.Unload();
+    gWater.Unload();
     gImportedAssets.Unload();
     CloseWindow();
     return EXIT_SUCCESS;
