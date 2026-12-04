@@ -14,8 +14,10 @@ struct GraphicsPreferences {
     bool waterReflections=true;
     float hudScale=1, hudOpacity=.9f;
     bool hudVisible=true, minimap=true, compass=true, feed=true, cameraShake=true;
-    int mouse=6;
+    int mouse=6, fov=76;
     float adsSensitivity=.66f;
+    bool uiMotion=true;
+    float uiScale=1.f;
 };
 
 inline std::filesystem::path PreferencesFile() {
@@ -45,6 +47,9 @@ inline GraphicsPreferences ReadGraphicsPreferences(std::istream& f) {
         result.mouse=std::clamp(mouse,1,10);
         result.adsSensitivity=std::isfinite(ads)?std::clamp(ads,.25f,1.0f):.66f;
     }
+    int motion=1; float ui=1;
+    if(f>>motion>>ui) { result.uiMotion=motion!=0; result.uiScale=std::isfinite(ui)?std::clamp(ui,.85f,1.15f):1.f; }
+    int fov=76; if(f>>fov) result.fov=std::clamp(fov,60,100);
     return result;
 }
 inline GraphicsPreferences LoadGraphicsPreferences() {
@@ -61,6 +66,6 @@ inline void SaveGraphicsPreferences(const GraphicsPreferences& options) {
                                <<' '<<int(options.hudVisible)<<' '<<int(options.minimap)
                                <<' '<<int(options.compass)<<' '<<int(options.feed)
                                <<' '<<int(options.cameraShake)<<' '<<options.mouse
-                               <<' '<<options.adsSensitivity<<'\n';
+                               <<' '<<options.adsSensitivity<<' '<<int(options.uiMotion)<<' '<<options.uiScale<<' '<<options.fov<<'\n';
 }
 }

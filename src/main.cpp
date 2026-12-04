@@ -3,6 +3,9 @@
 #include "FireInputGate.hpp"
 #include "SceneDetail.hpp"
 #include "GraphicsPreferences.hpp"
+#include "UiTheme.hpp"
+#include "UiProgress.hpp"
+#include "ArsenalPreview.hpp"
 #include "CombatHud.hpp"
 #include "PlayerMovement.hpp"
 #include "ViewmodelMotion.hpp"
@@ -40,14 +43,8 @@ namespace {
 
 namespace f = fieldlite;
 
-constexpr Color kBlue{75, 137, 224, 255};
-constexpr Color kRed{227, 89, 78, 255};
-constexpr Color kGold{246, 203, 102, 255};
-constexpr Color kWhite{243, 247, 246, 255};
-constexpr Color kMuted{163, 185, 200, 255};
-constexpr Color kPanel{26, 43, 60, 242};
-
-enum class Screen { Title, Setup, Loadout, Playing, Paused, Settings, Results };
+constexpr Color kBlue=flui::Blue, kRed=flui::Red, kGold=flui::Sand, kWhite=flui::Ink, kMuted=flui::Muted;
+enum class Screen { Title, Setup, Loadout, Arsenal, Playing, Paused, Settings, Results, Career, Loading };
 
 Vector3 V(f::Vec3 p) { return {p.x, p.y, p.z}; }
 
@@ -63,38 +60,15 @@ Color Tint(Color value, float multiplier) {
 Color TeamColor(f::Team team) { return team == f::Team::Blue ? kBlue : kRed; }
 Color OwnerColor(int owner) { return owner == 0 ? kBlue : owner == 1 ? kRed : kMuted; }
 
-bool UiButton(Rectangle r, const char* label, bool selected = false, int size = 23) {
-    const Vector2 mouse = GetMousePosition();
-    const bool hovered = CheckCollisionPointRec(mouse, r);
-    const Color base = selected ? Color{69, 123, 172, 247} : hovered ? Color{57, 86, 113, 250} : kPanel;
-    DrawRectangleRounded(r, 0.12f, 6, base);
-    DrawRectangleRoundedLinesEx(r, 0.12f, 6, selected ? 2.6f : 1.2f,
-                                selected ? kGold : hovered ? kWhite : Color{108, 134, 154, 180});
-    DrawText(label, static_cast<int>(r.x + (r.width - MeasureText(label, size))*0.5f),
-             static_cast<int>(r.y + (r.height-size)*0.5f), size, kWhite);
-    return hovered && IsMouseButtonPressed(MOUSE_BUTTON_LEFT);
+using flui::Text;
+using flui::Width;
+bool UiButton(Rectangle r,const char* label,bool selected=false,int size=20) {
+    return flui::Button(r,label,selected,size);
 }
-
-void SmallLabel(const char* text, int x, int y, int size = 17, Color color = kMuted) {
-    DrawText(text, x, y, size, color);
+void SmallLabel(const char* label,int x,int y,int size=17,Color color=kMuted) {
+    Text(label,x,y,size,color);
 }
-
-void Panel(Rectangle r) {
-    DrawRectangleRounded(r, 0.035f, 8, kPanel);
-    DrawRectangleRoundedLinesEx(r, 0.035f, 8, 1.0f, {118, 154, 179, 99});
-}
-
-void DrawBackdrop(int w, int h) {
-    DrawRectangleGradientV(0, 0, w, h, {79, 140, 177, 255}, {16, 35, 51, 255});
-    const float sx = static_cast<float>(w)/1600.0f;
-    const float sy = static_cast<float>(h)/900.0f;
-    DrawTriangle({0, 675*sy}, {380*sx, 320*sy}, {740*sx, 675*sy}, {50, 78, 93, 255});
-    DrawTriangle({310*sx, 680*sy}, {845*sx, 370*sy}, {1220*sx, 680*sy}, {44, 70, 83, 255});
-    DrawTriangle({980*sx, 680*sy}, {1460*sx, 290*sy}, {w*1.0f, 680*sy}, {36, 60, 73, 255});
-    DrawRectangleGradientV(0, static_cast<int>(h*0.61f), w, static_cast<int>(h*0.4f),
-                           {24, 45, 53, 180}, {10, 19, 27, 255});
-    DrawRectangle(0, h-7, w, 7, kGold);
-}
+void Panel(Rectangle r) { flui::PanelBox(r); }
 
 bool PointBlocked(f::Vec3 position, const std::vector<f::Obstacle>& obstacles,
                   float radius = 0.6f) {
@@ -170,7 +144,7 @@ std::vector<f::VehicleState> CreateVehicles(const f::MapPreset& map) {
 }
 
 struct RoundConfig {
-    int mapIndex = 0;
+    int mapIndex = 1;
     int botCount = 12;
     f::MatchSettings rules{};
     float timeLimit = 0; // 0 means no time limit
@@ -1198,12 +1172,12 @@ void DrawMinimap(const GameSession& game,Rectangle area,float opacity) {
     if(area.width<10)return;
     const auto color=[opacity](Color c){return Fade(c,opacity);};
     const int x=int(area.x),y=int(area.y),size=int(area.width);
-    DrawRectangle(x,y,size,size,color({17,32,41,255}));
+    DrawRectangle(x,y,size,size,color({23,31,37,240}));
     const auto px=[&](float v){return x+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
     const auto py=[&](float v){return y+(v+game.map.halfSize)/(2*game.map.halfSize)*size;};
     for (const auto& ob:game.map.obstacles) {
         const float bw=ob.size.x/(2*game.map.halfSize)*size,bh=ob.size.z/(2*game.map.halfSize)*size;
-        DrawRectangleRec({px(ob.center.x)-bw*.5f,py(ob.center.z)-bh*.5f,bw,bh},color({58,79,91,255}));
+        DrawRectangleRec({px(ob.center.x)-bw*.5f,py(ob.center.z)-bh*.5f,bw,bh},color({62,72,78,255}));
     }
     for (const auto& point:game.match.Points())
         DrawPoly({px(point.position.x),py(point.position.z)},4,4.2f,0,color(OwnerColor(point.owner)));
@@ -1211,7 +1185,6 @@ void DrawMinimap(const GameSession& game,Rectangle area,float opacity) {
         DrawCircle(int(px(bot.position.x)),int(py(bot.position.z)),2.f,color(kBlue));
     const auto& p=game.sim.Player().position;
     DrawCircle(int(px(p.x)),int(py(p.z)),3.3f,color(kGold));
-    DrawRectangleLines(x,y,size,size,color({124,158,174,255}));
 }
 
 void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
@@ -1221,10 +1194,10 @@ void DrawWorldLabels(const GameSession& game, const Camera3D& camera, int h) {
         if (location.y < 50 || location.y > h-150 || location.x < 20 ||
             location.x > GetScreenWidth()-20) continue;
         const int size = 15;
-        const int width = MeasureText(flag.name.c_str(), size);
+        const int width = Width(flag.name.c_str(), size);
         DrawRectangle(static_cast<int>(location.x-width*0.5f-8),
                       static_cast<int>(location.y-5), width+16, 22, {19, 31, 42, 190});
-        DrawText(flag.name.c_str(), static_cast<int>(location.x-width*0.5f),
+        Text(flag.name.c_str(), static_cast<int>(location.x-width*0.5f),
                  static_cast<int>(location.y-1), size, OwnerColor(flag.owner));
     }
 }
@@ -1240,7 +1213,7 @@ void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud
     const std::string equip=std::string(move.prone?"PRONE":move.sliding?"SLIDE":move.tactical?"TACTICAL SPRINT":
             move.sprinting?"SPRINT":move.crouched?"CROUCH":game.mounted>=0?"VEHICLE":OpticLabel(ops.optic))+
              (ops.quiet?" / QUIET":"")+(ops.grip?" / GRIP":"")+(ops.largeMag?" / EXT":"");
-    f::CombatHudSettings settings{ui.hudScale,ui.hudOpacity,ui.hudVisible,ui.minimap,ui.compass,ui.feed};
+    f::CombatHudSettings settings{ui.hudScale,ui.hudOpacity,ui.hudVisible,ui.minimap,ui.compass,ui.feed,ui.uiMotion};
     f::CombatHudFrame frame;
     frame.width=w;frame.height=h;frame.dt=dt;frame.yawRadians=yaw;frame.health=player.health;
     frame.reticleSpread=std::clamp(3.2f+attached.spreadRadians*280.f+move.speed*.75f+
@@ -1257,7 +1230,22 @@ void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud
     hud.Draw(frame,settings);
     if (!ui.hudVisible) return;
     DrawMinimap(game,hud.MinimapRect(frame,settings),ui.hudOpacity);
-    if (ui.compass && damage>.10f) {
+    const auto& points=game.match.Points();
+    if(!points.empty()) {
+        const float sc=std::min(w/1280.f,h/720.f)*ui.hudScale;
+        const float x=w*.5f-(points.size()*22.f-3.f)*sc*.5f, y=(ui.compass?80:45)*sc;
+        for(size_t i=0;i<points.size();++i) {
+            const auto& p=points[i];
+            const float dx=x+22.f*sc*i;
+            const int fs=std::max(9,int(11*sc));
+            DrawRectangleRec({dx,y,19*sc,17*sc},Fade({22,28,33,240},ui.hudOpacity));
+            const Color tint=Fade(p.contested?kGold:OwnerColor(p.owner),ui.hudOpacity);
+            char key[]={char('A'+i),0};
+            flui::Center(key,int(dx+9.5f*sc),int(y+1*sc),fs,tint,true);
+            DrawRectangleRec({dx,y+16*sc,19*sc,std::max(1.f,sc)},tint);
+        }
+    }
+    if (damage>.10f) {
         const auto src=game.sim.DamageSource();
         const float bearing=std::atan2(src.x-player.position.x,src.z-player.position.z);
         const float delta=std::remainder(yaw-bearing,2.f*PI);
@@ -1265,50 +1253,54 @@ void DrawHud(const GameSession& game,int w,int h,bool showHelp,f::CombatHud& hud
         const Vector2 at{w*.5f+direction.x*56,h*.5f+direction.y*56};
         DrawTriangle({at.x-direction.y*6,at.y+direction.x*6},
                      {at.x+direction.y*6,at.y-direction.x*6},
-                     {at.x+direction.x*10,at.y+direction.y*10},Fade(kRed,damage));
+                     {at.x+direction.x*10,at.y+direction.y*10},Fade(kRed,damage*ui.hudOpacity));
     }
     if (showHelp) {
         Panel({30,104,475,118});
         SmallLabel("SHIFT sprint  /  LEFT ALT tactical sprint",42,116,17,kWhite);
         SmallLabel("CTRL crouch  /  Z prone  /  X sprint-slide  /  SPACE vault",42,142,15,kWhite);
         SmallLabel("B fire mode  /  I inspect  /  R reload  /  TAB scoreboard",42,168,15,kWhite);
-        SmallLabel("F1 help  /  ESC settings  /  E vehicle",42,194,16,kWhite);
+        SmallLabel("F1 help  /  ESC pause  /  E vehicle",42,194,16,kWhite);
     }
     if (nearbyVehicle>=0&&game.mounted<0)
-        DrawText(TextFormat("E  ENTER %s",f::GetVehicleSpec(game.vehicles[nearbyVehicle].type).name),
+        Text(TextFormat("E  ENTER %s",f::GetVehicleSpec(game.vehicles[nearbyVehicle].type).name),
                  w/2-135,h-104,17,kWhite);
-    if (game.map.railYard||game.config.timeLimit>0) DrawFPS(w-94,17);
+
     if (game.config.timeLimit>0&&!game.demoTimeline.CombatReady())
-        DrawText(TextFormat("PRACTICE  %ds",int(std::ceil(game.demoTimeline.PracticeRemaining()))),w/2-83,123,18,kGold);
-    if (player.health<=0)
-        DrawText(TextFormat("DOWN  %.1fs  /  L LOADOUT",std::max(0.f,player.respawnTime)),w/2-145,h/2+68,20,kRed);
+        Text(TextFormat("PRACTICE  %ds",int(std::ceil(game.demoTimeline.PracticeRemaining()))),w/2-83,int(126*std::max(1.f,ui.hudScale)),18,kGold);
+
 }
 
 void DrawScoreboard(const GameSession& game, int w, int h) {
-    const int cw = std::min(650, w-80), cx = w/2-cw/2;
-    Panel({static_cast<float>(cx), 93.0f, static_cast<float>(cw), 344.0f});
-    DrawText("MATCH STATUS", cx+28, 116, 31, kWhite);
-    DrawText(game.match.Mode() == f::MatchMode::Battle ? "BATTLE" : "SKIRMISH",
-             cx+cw-180, 124, 23, kGold);
-    int blueBots = 1, redBots = 0;
-    for (const auto& bot : game.sim.Bots()) {
-        if (bot.health <= 0) continue;
-        if (bot.team == f::Team::Blue) ++blueBots; else ++redBots;
+    const int x=w/2-360,y=h/2-244;
+    Panel({float(x),float(y),720,488});
+    Text("LIVE / MATCH REPORT",x+26,y+20,14,flui::Steel,true);
+    Text("Scoreboard",x+24,y+43,36);
+    int alive[]={game.sim.Player().health>0?1:0,0};
+    for (const auto& bot:game.sim.Bots()) if(bot.health>0) ++alive[bot.team==f::Team::Blue?0:1];
+    const bool battle=game.match.Mode()==f::MatchMode::Battle;
+    for(int team=0;team<2;++team) {
+        const int col=x+26+team*342;
+        const Color color=team==0?kBlue:kRed;
+        flui::Rect({float(col),float(y+105),326,82},{34,45,54,255});
+        Text(team==0?"Blue team":"Red team",col+15,y+115,19,color);
+        Text(TextFormat("%d active",alive[team]),col+15,y+146,15,kMuted);
+        const int total=battle?(team==0?game.match.BlueTickets():game.match.RedTickets()):
+                                (team==0?game.match.BlueFrags():game.match.RedFrags());
+        Text(TextFormat("%d",total),col+243,y+127,30,color);
     }
-    DrawText(TextFormat("BLUE  %d alive", blueBots), cx+35, 173, 25, kBlue);
-    DrawText(TextFormat("RED  %d alive", redBots), cx+cw-245, 173, 25, kRed);
-    DrawText(TextFormat("KILLS %d   DEATHS %d", game.sim.Score().playerKills,
-                        game.sim.Score().playerDeaths), cx+35, 218, 21, kWhite);
-    SmallLabel("CONTROL POINTS", cx+35, 255, 18, kMuted);
-    int y = 284;
-    for (const auto& point : game.match.Points()) {
-        DrawCircle(cx+43, y+8, 6, OwnerColor(point.owner));
-        DrawText(point.name.c_str(), cx+60, y, 17, kWhite);
-        DrawText(point.contested ? "CONTESTED" : point.owner == 0 ? "BLUE" : point.owner == 1 ? "RED" : "NEUTRAL",
-                 cx+cw-154, y, 16, point.contested ? kGold : OwnerColor(point.owner));
-        y += 28;
+    const auto& personal=game.sim.Score();
+    Text(TextFormat("YOU    %d eliminations    /    %d deaths",personal.playerKills,personal.playerDeaths),x+27,y+210,17);
+    Text("OBJECTIVE",x+27,y+258,14,flui::Steel,true);
+    Text("STATUS",x+532,y+258,14,flui::Steel,true);
+    int line=y+285;
+    for(const auto& point:game.match.Points()) {
+        flui::Rule(x+27,line,665);
+        Text(point.name.c_str(),x+29,line+6,16);
+        Text(point.contested?"Contested":point.owner==0?"Blue controlled":point.owner==1?"Red controlled":"Neutral",
+             x+532,line+6,15,point.contested?kGold:OwnerColor(point.owner));
+        line+=32;
     }
-    (void)h;
 }
 
 int NearestEnterableVehicle(const GameSession& game) {
@@ -1319,12 +1311,6 @@ int NearestEnterableVehicle(const GameSession& game) {
             f::NearVehicle(vehicle, game.sim.Player().position, 4.0f)) return static_cast<int>(i);
     }
     return -1;
-}
-
-void DrawMenuHeader(const char* title, const char* subtitle, int x, int y) {
-    DrawText(title, x, y, 47, kWhite);
-    SmallLabel(subtitle, x+3, y+62, 20, kMuted);
-    DrawRectangle(x, y+99, 122, 4, kGold);
 }
 
 } // namespace
@@ -1408,13 +1394,14 @@ void PrepareSunMap(const GameSession& game,const Camera3D& camera,int preset,
 
 int main() {
     SetConfigFlags(FLAG_MSAA_4X_HINT | FLAG_WINDOW_RESIZABLE);
-    InitWindow(1600, 900, "FieldLite - Combined Arms / C++");
+    InitWindow(1600, 900, "FieldLite - Meridian");
     if (!IsWindowReady()) {
         const char* error = "FieldLite cannot create an OpenGL window. Update the graphics driver.";
         std::fprintf(stderr, "%s\n", error);
         ShowStartupError(error);
         return EXIT_FAILURE;
     }
+    flui::Init();
     gImportedAssets.Load();
     f::VisualPipeline visual;
     visual.Init();
@@ -1433,17 +1420,31 @@ int main() {
     bool cursorDisabled = false;
     bool running = true;
     bool showHelp = false;
-    int mapIndex = 0;
+    int mapIndex = 1;
     int botsPerTeam = 12;
     int weaponIndex = 0;
-    int spawnFlag = 0;
-    int fieldOfView = 76;
+    int spawnFlag = -1;
+    int compareWeapon=-1;
+    bool arsenalCompare=false;
+    std::array<f::WeaponOptions,f::kGameWeaponCount> savedKit{};
+    flui::Career career=flui::LoadCareer();
+    Screen shownScreen=Screen::Loading;
+    float screenAge=0;
+    bool mapOnly=false;
+    int loadFrames=0;
+    bool loadDirect=false;
+    RoundConfig pendingRound;
+    std::unique_ptr<GameSession> menuScene;
+    int menuSceneMap=-1;
+    double menuClock=0;
     auto graphics=f::LoadGraphicsPreferences();
+    auto& fieldOfView=graphics.fov;
     auto& sceneDetail=graphics.detail;
     auto& mouseSensitivity=graphics.mouse;
     f::PlayerMovement locomotion;
     f::MovementFrame move{};
     f::CombatHud combatHud;
+    f::ArsenalPreview arsenalPreview;
     f::GameAudio audio;
     audio.Init();
     f::ViewmodelMotion viewMotion;
@@ -1494,7 +1495,9 @@ int main() {
 
     while (running && !WindowShouldClose()) {
         const int w = GetScreenWidth(), h = GetScreenHeight();
-        const int cx = w/2;
+        flui::SetupCanvas(w,h);
+        flui::scale*=std::clamp(graphics.uiScale,.90f,1.10f);
+        flui::margin=(w-1280*flui::scale)*.5f;
         const float dt = std::clamp(GetFrameTime(), 0.0f, 0.05f);
         const bool playing = screen == Screen::Playing;
         bool viewFired=false;
@@ -1693,12 +1696,22 @@ int main() {
                 }
                 if (game.config.timeLimit > 0 && game.matchTime >= game.config.timeLimit)
                     game.match.FinishOnTime();
-                if (game.match.Winner() >= 0) screen = Screen::Results;
+                if (game.match.Winner() >= 0) {
+                    const auto& score=game.sim.Score();
+                    career.rounds++;
+                    career.wins+=game.match.Winner()==0;
+                    career.kills+=score.playerKills;career.deaths+=score.playerDeaths;
+                    flui::SaveCareer(career);
+                    screen=Screen::Results;
+                }
             }
         } else if (screen == Screen::Paused && IsKeyPressed(KEY_ESCAPE)) {
             enterPlaying();
         } else if (screen == Screen::Loadout && IsKeyPressed(KEY_ESCAPE)) {
             screen = session && session->hasDeployed ? Screen::Paused : Screen::Setup;
+        } else if (IsKeyPressed(KEY_ESCAPE)) {
+            if(screen==Screen::Settings) screen=settingsReturn;
+            else if(screen==Screen::Arsenal||screen==Screen::Career||screen==Screen::Setup) screen=Screen::Title;
         }
 
         if (session) {
@@ -1753,8 +1766,46 @@ int main() {
             }
         }
 
+        if (screen==Screen::Loading && ++loadFrames>=8) {
+            newSession(pendingRound);
+            spawnFlag=-1;
+            if(loadDirect) {
+                session->Deploy(spawnFlag,weaponIndex);
+                session->sim.EquipOptions(savedKit[weaponIndex]);
+                enterPlaying();
+            } else {
+                options=savedKit[weaponIndex];
+                screen=Screen::Loadout;
+            }
+        }
+        if(screen!=shownScreen){shownScreen=screen;screenAge=0;}
+        else screenAge+=dt;
+        if(screen==Screen::Arsenal||screen==Screen::Loadout) {
+            const Rectangle view=flui::Physical({382,260,451,204});
+            arsenalPreview.Prepare(view,weaponIndex,!graphics.uiMotion,dt,[&]{
+                const Color finishes[]={WHITE,{146,162,136,255},{175,192,209,255},{199,169,131,255}};
+                const auto tint=finishes[std::clamp(int(options.paint),0,3)];
+                const auto it=gImportedAssets.items.find(f::kViewKeys[weaponIndex]);
+                if(it!=gImportedAssets.items.end()){
+                    const auto& item=it->second;
+                    const Vector3 extent=Vector3Subtract(item.bounds.max,item.bounds.min);
+                    const Vector3 center=Vector3Scale(Vector3Add(item.bounds.min,item.bounds.max),.5f);
+                    const float sf=2.6f/std::max({.001f,extent.x,extent.y,extent.z});
+                    Vector3 pos=Vector3Scale(center,-sf);
+                    if(extent.x>extent.z && extent.x>extent.y){
+                        rlPushMatrix();rlRotatef(90,0,1,0);DrawModel(item.model,pos,sf,tint);rlPopMatrix();
+                    } else DrawModel(item.model,pos,sf,tint);
+                } else if(weaponIndex==6) {
+                    // Same stylized tube silhouette as the legacy arcade launcher.
+                    DrawCylinderEx({0,0,-1.2f},{0,0,1.2f},.155f,.145f,14,{107,117,91,255});
+                    DrawCylinderEx({0,0,1.1f},{0,0,1.3f},.182f,.182f,14,{151,158,147,255});
+                    DrawCube({0,-.25f,.2f},.16f,.31f,.23f,{59,63,59,255});
+                }
+            });
+        } else arsenalPreview.Suspend();
         const bool drawWorld=session && (screen==Screen::Playing || screen==Screen::Paused ||
-                                          screen==Screen::Results || screen==Screen::Loadout);
+                                          screen==Screen::Results || screen==Screen::Loadout ||
+                                          (screen==Screen::Settings && settingsReturn==Screen::Paused));
         if (drawWorld) {
             const auto& map=session->map;
             visual.SetAtmosphere(map.hasWater?Color{134,170,174,255}:map.railYard?Color{189,176,154,255}
@@ -1841,290 +1892,279 @@ int main() {
                 DrawWorldLabels(game, camera, h);
                 DrawHud(game,w,h,showHelp,combatHud,graphics,dt,yaw,move,hitmarkerTime,damagePulse,
                         singleMode[game.sim.Player().weaponIndex],NearestEnterableVehicle(game));
-                if (IsKeyDown(KEY_TAB)) DrawScoreboard(game, w, h);
+                if(game.sim.Player().health<=0) {
+                    DrawRectangle(0,0,w,h,{10,16,22,70});
+                    flui::Begin();
+                    Panel({453,276,374,143});
+                    flui::Center("OUT OF ACTION",640,292,15,kRed,true);
+                    flui::Center(TextFormat("%.1f s",std::max(0.f,game.sim.Player().respawnTime)),640,320,36);
+                    flui::Center("Auto redeploy   /   L  Loadout",640,378,17,kMuted);
+                    flui::End();
+                }
+                if (IsKeyDown(KEY_TAB)) {flui::Begin();DrawScoreboard(game,1280,720);flui::End();}
             } else {
                 DrawRectangle(0, 0, w, h, {13, 22, 33, 170});
             }
         } else {
-            DrawBackdrop(w, h);
+            const int scenicMap=screen==Screen::Loading?pendingRound.mapIndex:mapIndex;
+            if(scenicMap!=menuSceneMap) {
+                RoundConfig scenic;scenic.mapIndex=scenicMap;scenic.botCount=0;
+                menuScene=std::make_unique<GameSession>(scenic);
+                menuSceneMap=scenicMap;
+            }
+            if(graphics.uiMotion)menuClock+=dt;
+            const float drift=std::sin(float(menuClock)*.21f)*3.2f;
+            Camera3D vista{{-26.f+drift,13.f,-39.f},{11.f,2.f,8.f},{0,1,0},49.f,CAMERA_PERSPECTIVE};
+            ClearBackground({101,126,139,255});
+            gAtmosphere.DrawSky(w,h,menuScene->map.railYard?flart::Biome::Rail:
+                                   menuScene->map.hasWater?flart::Biome::Tidal:flart::Biome::Granite,
+                                vista,menuClock,true);
+            BeginMode3D(vista);
+            DrawArena(*menuScene,f::SceneDetail::Low,&vista,menuClock);
+            EndMode3D();
+            DrawRectangle(0,0,w,h,{12,19,25,screen==Screen::Title?static_cast<unsigned char>(44):static_cast<unsigned char>(137)});
+            DrawRectangleGradientH(0,0,w*3/4,h,{10,16,22,250},{10,16,22,0});
+            DrawRectangleGradientV(0,h*2/3,w,h-h*2/3,{10,16,22,0},{10,16,22,236});
         }
 
-        const int pageX = std::max(40, cx-580);
+        const bool menuDraw=screen!=Screen::Playing;
+        if(menuDraw) flui::Begin(graphics.uiMotion?.70f+.30f*std::clamp(screenAge/.19f,0.f,1.f):1.f);
+        const auto mainButton=[&](int i,const char* label,bool emph=false){
+            Rectangle r{66,300.f+i*51,304,43};
+            const bool hit=flui::Button(r,label,emph,18,true);
+            flui::Chevron(r.x+r.width-24,r.y+r.height*.5f);
+            return hit;
+        };
         if (screen == Screen::Title) {
-            DrawText("FIELDLITE", pageX, h/2-245, 76, kWhite);
-            DrawText("COMBINED ARMS  //  C++ EDITION", pageX+5, h/2-161, 24, kGold);
-            SmallLabel("Original low-poly single-player battlefield", pageX+5,
-                       h/2-119, 23, kMuted);
-            if (UiButton({static_cast<float>(pageX+5), h/2-47.0f, 352, 72},
-                         "START BATTLE", true, 28)) screen = Screen::Setup;
-            if (UiButton({static_cast<float>(pageX+382), h/2-47.0f, 352, 72},
-                         "QUICK DEMO", false, 28)) {
-                RoundConfig demo;
-                demo.mapIndex = 0;
-                demo.botCount = 8;
-                demo.rules.startingTickets = 48;
-                demo.timeLimit = 45.0f;
-                newSession(demo);
-                session->Deploy(-1, 0);
-                enterPlaying();
+            flui::Text("FIELDLITE  /  MERIDIAN",67,51,14,flui::Steel,true);
+            Text("FIELDLITE",61,84,86);
+            SmallLabel("Combined-arms sandbox",67,191,24,kWhite);
+            SmallLabel("OFFLINE OPERATIONS",67,254,15,flui::Steel);
+            if(mainButton(0,"Play",true)){mapOnly=false; screen=Screen::Setup;}
+            if(mainButton(1,"Arsenal")){options=savedKit[weaponIndex];screen=Screen::Arsenal;}
+            if(mainButton(2,"Select map")){mapOnly=true;screen=Screen::Setup;}
+            if(mainButton(3,"Settings")){settingsReturn=Screen::Title;screen=Screen::Settings;}
+            if(mainButton(4,"Career statistics"))screen=Screen::Career;
+            if(mainButton(5,"Exit"))running=false;
+            Panel({915,535,299,107});
+            SmallLabel("FIELD TRAINING",935,548,13,flui::Steel);
+            SmallLabel("8 s practice  /  45 s match",935,569,16,kWhite);
+            if (flui::Button({935,596,258,32},"Quick Demo",false,16,true)) {
+                pendingRound={};pendingRound.mapIndex=mapIndex;pendingRound.botCount=8;
+                pendingRound.rules.startingTickets=48;pendingRound.timeLimit=45.f;
+                loadDirect=true;loadFrames=0;screen=Screen::Loading;
             }
-            SmallLabel("8s practice  /  45s battle", pageX+389, h/2+39, 19);
-            if (UiButton({static_cast<float>(pageX+5), h/2+41.0f, 352, 65},
-                         "SETTINGS", false, 25)) {
-                settingsReturn = Screen::Title; screen = Screen::Settings;
-            }
-            if (UiButton({static_cast<float>(pageX+5), h/2+122.0f, 352, 65},
-                         "EXIT", false, 25)) running = false;
-            SmallLabel("Tactical AI  /  Capture points  /  Vehicles  /  37 profiles",
-                       pageX+5, h-75, 17, {193, 213, 223, 255});
+            flui::Rule(66,660,1148);
+            SmallLabel("LOCAL PLAY     /     VERSION 0.12.0",67,674,13);
+            SmallLabel(f::MapNames()[mapIndex].c_str(),974,674,13);
         }
-        if (screen == Screen::Setup) {
-            DrawMenuHeader("MATCH CONFIGURATION", "Build your own offline battlefield", pageX,
-                           std::max(45, h/2-341));
-            const int x = pageX+10, y = std::max(160, h/2-211);
-            Panel({static_cast<float>(x), static_cast<float>(y), 710, 438});
-            SmallLabel("MAP", x+23, y+23, 22, kWhite);
-            const auto mapNames = f::MapNames();
-            for (int i = 0; i < static_cast<int>(mapNames.size()); ++i) {
-                if (UiButton({static_cast<float>(x+25+i*218), y+62.0f, 207, 67},
-                             mapNames[static_cast<size_t>(i)].c_str(), mapIndex == i, 19))
-                    mapIndex = i;
+        else if (screen==Screen::Setup) {
+            flui::Header("OPERATIONS / 01",mapOnly?"Select map":"Play","Set the location and rules for a local match.");
+            const auto mapNames=f::MapNames();
+            static constexpr const char* overviews[]={"Town blocks & terraces","Docks & island approaches","Freight lines & platforms"};
+            for(int i=0;i<int(mapNames.size());++i) {
+                const float x=64.f+390*i;
+                Panel({x,201,372,136});
+                Text(TextFormat("SECTOR  0%d",i+1),int(x)+20,217,14,flui::Steel,true);
+                if(flui::Button({x+15,244,342,51},mapNames[i].c_str(),mapIndex==i,23,true)) mapIndex=i;
+                SmallLabel(overviews[i],int(x)+20,306,15);
             }
-            SmallLabel("GAME MODE", x+23, y+148, 22, kWhite);
-            if (UiButton({static_cast<float>(x+25), y+186.0f, 315, 63},
-                         "BATTLE / TICKETS", gameMode == f::MatchMode::Battle, 21))
-                gameMode = f::MatchMode::Battle;
-            if (UiButton({static_cast<float>(x+359), y+186.0f, 315, 63},
-                         "SKIRMISH / KILLS", gameMode == f::MatchMode::Skirmish, 21))
-                gameMode = f::MatchMode::Skirmish;
-            SmallLabel("SOLDIERS PER TEAM", x+23, y+269, 20, kWhite);
-            DrawText(TextFormat("%d", botsPerTeam), x+335, y+307, 33, kGold);
-            if (UiButton({static_cast<float>(x+25), y+304.0f, 70, 54}, "-", false, 32))
-                botsPerTeam = std::max(4, botsPerTeam-4);
-            if (UiButton({static_cast<float>(x+589), y+304.0f, 85, 54}, "+", false, 32))
-                botsPerTeam = std::min(40, botsPerTeam+4);
-            constexpr std::array<const char*, 3> mapNotes{
-                "Town blocks and terraces around Memorial Court.",
-                "Long piers link the approaches to Signal Island.",
-                "Freight cars divide the Switchyard and two platforms."
-            };
-            SmallLabel(mapNotes[static_cast<size_t>(mapIndex)], x+23, y+378, 18, kWhite);
-            SmallLabel("5 control points on every map", x+23, y+404, 15, kMuted);
-            if (UiButton({static_cast<float>(x), y+462.0f, 346, 65}, "BACK", false, 24))
-                screen = Screen::Title;
-            if (UiButton({static_cast<float>(x+369), y+462.0f, 341, 65},
-                         "CHOOSE LOADOUT", true, 24)) {
-                RoundConfig setup;
-                setup.mapIndex = mapIndex;
-                setup.botCount = botsPerTeam;
-                setup.rules.mode = gameMode;
-                newSession(setup);
-                spawnFlag = 0;
-                screen = Screen::Loadout;
+            if(!mapOnly){
+                Panel({64,360,760,201});
+                Text("Rules of engagement",84,374,24);
+                if(UiButton({84,419,344,52},"Battle / Tickets",gameMode==f::MatchMode::Battle,20))gameMode=f::MatchMode::Battle;
+                if(UiButton({446,419,350,52},"Skirmish / Score",gameMode==f::MatchMode::Skirmish,20))gameMode=f::MatchMode::Skirmish;
+                float n=float(botsPerTeam);
+                if(flui::Slider({85,500,706,40},"Soldiers per team",n,4,40,9))botsPerTeam=int(n);
+                Panel({846,360,370,201});
+                Text("Field briefing",867,379,24);
+                SmallLabel("Capture the five control points.",869,429,17);
+                SmallLabel("Deploy from a friendly sector.",869,459,17);
+            }
+            if(UiButton({64,620,170,49},"Back"))screen=Screen::Title;
+            if(UiButton({948,620,268,49},mapOnly?"Confirm map":"Choose loadout",true)) {
+                if(mapOnly) screen=Screen::Title;
+                else {
+                    pendingRound={};pendingRound.mapIndex=mapIndex;pendingRound.botCount=botsPerTeam;
+                    pendingRound.rules.mode=gameMode;
+                    loadDirect=false;loadFrames=0;screen=Screen::Loading;
+                }
             }
         }
-        if (screen == Screen::Loadout && session) {
-            DrawMenuHeader("DEPLOYMENT", "Choose a weapon and a friendly spawn point",
-                           pageX, 55);
-            const int rightX=pageX+654;
-            Panel({float(pageX),153,635,float(h-243)});
-            Panel({float(rightX),153,475,float(h-243)});
-            constexpr const char* tabs[]={"STARTER","ASSAULT","SMG","SUPPORT","PRECISION","SHOTGUN","SIDEARM"};
-            for (int i=0;i<7;++i) {
-                if (UiButton({float(pageX+12+i*87),171,83,38},tabs[i],armorTab==i,13)) armorTab=i;
+        else if (screen==Screen::Arsenal || (screen==Screen::Loadout&&session)) {
+            const bool deploy=screen==Screen::Loadout;
+            flui::Header(deploy?"OPERATIONS / 02":"ARMORY / FIELD EQUIPMENT",deploy?"Deployment":"Arsenal",
+                         deploy?"Select your class, equipment and insertion point.":"Inspect game models and build your loadout.");
+            const int rx=862;
+            Panel({64,193,288,407});Panel({369,193,477,407});Panel({862,193,354,407});
+            Text("Weapon classes",82,207,21);
+            constexpr const char* tabs[]={"Starter","Assault","SMG","Support","Precision","Shotgun","Sidearm"};
+            for(int i=0;i<7;++i) {
+                if(UiButton({82.f+(i%3)*84,244.f+(i/3)*32,78,27},tabs[i],armorTab==i,12))armorTab=i;
             }
-            constexpr int starts[]={0,7,15,21,25,30,33};
-            constexpr int ends[]={7,15,21,25,30,33,37};
-            const int first=starts[armorTab],last=ends[armorTab];
-            const int stride=std::min(57,std::max(32,(h-330)/8));
-            for (int i=first;i<last;++i) {
+            constexpr int starts[]={0,7,15,21,25,30,33}, ends[]={7,15,21,25,30,33,37};
+            const int start=starts[armorTab],end=ends[armorTab];
+            for(int i=start;i<end;++i) {
                 const auto& spec=f::GetWeaponSpec(static_cast<f::WeaponId>(i));
-                if (UiButton({float(pageX+17),223.f+(i-first)*stride,600,float(stride-4)},
-                             TextFormat("%s   /   %d  /  %s",spec.name,spec.magazine,spec.automatic?"AUTO":"SEMI"),
-                             weaponIndex==i,19)) {weaponIndex=i;options=session->sim.OptionsFor(i);}
+                if(flui::Button({81,350.f+(i-start)*29,253,26},spec.name,weaponIndex==i,16,true)) {
+                    if(i!=weaponIndex){compareWeapon=weaponIndex;weaponIndex=i;}
+                    options=savedKit[weaponIndex];
+                }
             }
             const auto kit=f::ApplyGameAttachments(static_cast<f::WeaponId>(weaponIndex),options,false);
-            SmallLabel(TextFormat("%s  /  %s",kit.name,f::ClassName(f::ClassOf(static_cast<f::WeaponId>(weaponIndex)))),
-                       rightX+19,168,18,kGold);
-            SmallLabel(TextFormat("GAME STATS   POWER %d   /   CAPACITY %d",int(kit.damage),kit.magazine),
-                       rightX+19,193,15,kMuted);
+            const auto oldKit=f::ApplyGameAttachments(static_cast<f::WeaponId>(std::max(0,compareWeapon)),
+                                                      savedKit[std::max(0,compareWeapon)],false);
+            Text(kit.name,387,205,27);
+            SmallLabel(f::ClassName(f::ClassOf(static_cast<f::WeaponId>(weaponIndex))),388,236,14,flui::Steel);
+            arsenalPreview.Draw({382,260,451,204});
+            if(UiButton({663,204,165,32},arsenalCompare?"Compare: on":"Compare: off",arsenalCompare,13))
+                arsenalCompare=!arsenalCompare;
+            f::DrawArsenalStats({383,475,448,111},kit,arsenalCompare&&compareWeapon>=0?&oldKit:nullptr);
+            Text("Modifications",rx+16,207,21);
+            SmallLabel("Optics",rx+17,241,14);
             for (int i=0;i<4;++i)
-                if(UiButton({float(rightX+15+i*113),217,106,38},OpticLabel(static_cast<f::Optic>(i)),int(options.optic)==i,16))
+                if(UiButton({float(rx+16+i*81),266,76,29},OpticLabel(static_cast<f::Optic>(i)),int(options.optic)==i,13))
                     options.optic=static_cast<f::Optic>(i);
-            if(UiButton({float(rightX+15),266,140,38},"QUIET",options.quiet,17))options.quiet=!options.quiet;
-            if(UiButton({float(rightX+164),266,140,38},"GRIP",options.grip,17))options.grip=!options.grip;
-            if(UiButton({float(rightX+313),266,140,38},"EXT. MAG",options.largeMag,17))options.largeMag=!options.largeMag;
-            constexpr const char* paints[]={"GRAY","FOREST","ICE","SAND"};
+            if(UiButton({float(rx+16),307,103,34},"Suppressor",options.quiet,13))options.quiet=!options.quiet;
+            if(UiButton({float(rx+123),307,98,34},"Grip",options.grip,13))options.grip=!options.grip;
+            if(UiButton({float(rx+225),307,112,34},"Extended mag",options.largeMag,13))options.largeMag=!options.largeMag;
+            SmallLabel("Finish",rx+17,352,14);
+            constexpr const char* paints[]={"Gray","Forest","Ice","Sand"};
             for(int i=0;i<4;++i)
-                if(UiButton({float(rightX+15+i*113),315,106,34},paints[i],options.paint==i,15))options.paint=i;
-            SmallLabel("FRIENDLY SPAWN",rightX+19,369,18,kWhite);
-            int next=0;
-            for (size_t i=0;i<session->match.Points().size();++i) {
-                const auto& point=session->match.Points()[i];
-                if(point.owner!=0) continue;
-                if(UiButton({float(rightX+16),396.f+next*40,438,34},point.name.c_str(),spawnFlag==int(i),16))spawnFlag=int(i);
+                if(UiButton({float(rx+16+i*81),376,76,29},paints[i],options.paint==i,13)){options.paint=i;arsenalPreview.Invalidate();}
+            savedKit[weaponIndex]=options;
+            flui::Rule(rx+16,423,320);
+            if(deploy) {
+                SmallLabel("INSERTION POINT",rx+17,431,14,flui::Steel);
+                int next=0;
+                if(UiButton({float(rx+17),458,154,33},"Main base",spawnFlag==-1,14))spawnFlag=-1;
                 ++next;
+                for(size_t i=0;i<session->match.Points().size();++i) {
+                    const auto& point=session->match.Points()[i];
+                    if(point.owner!=0)continue;
+                    if(UiButton({float(rx+17+(next%2)*161),458.f+(next/2)*38,154,33},
+                                point.name.c_str(),spawnFlag==int(i),13))spawnFlag=int(i);
+                    ++next;
+                }
+            } else {
+                SmallLabel("DRAG  Rotate    /    WHEEL  Zoom",rx+17,448,14);
+                SmallLabel("Right click resets the view.",rx+17,475,14);
+                SmallLabel("Values describe arcade gameplay.",rx+17,520,14);
             }
-            SmallLabel("Licensed game meshes and original arcade balance.",rightX+16,h-112,14,kMuted);
-            if (UiButton({static_cast<float>(pageX), static_cast<float>(h-72), 330, 58},
-                         "BACK", false, 23)) screen = session->hasDeployed
-                             ? Screen::Paused : Screen::Setup;
-            if (UiButton({static_cast<float>(pageX+769), static_cast<float>(h-72),
-                          385, 58}, "DEPLOY NOW", true, 25)) {
+            if(UiButton({64,620,172,49},"Back"))screen=deploy?(session->hasDeployed?Screen::Paused:Screen::Setup):Screen::Title;
+            if(deploy&&UiButton({948,620,268,49},"Deploy now",true)){
                 session->Deploy(spawnFlag,weaponIndex);
                 session->sim.EquipOptions(options);
                 locomotion.Reset();move={};viewMotion.Reset();prone=false;
                 enterPlaying();
             }
         }
-        if (screen == Screen::Paused && session) {
-            DrawText("PAUSED", cx-140, h/2-254, 59, kWhite);
-            if (UiButton({cx-209.0f, h/2-142.0f, 418, 67}, "RESUME", true, 27))
-                enterPlaying();
-            if (UiButton({cx-209.0f, h/2-62.0f, 418, 63}, "CHANGE LOADOUT", false, 23)) {
+        else if (screen==Screen::Paused && session) {
+            Panel({64,168,432,405});
+            SmallLabel("IN MATCH",86,189,14,flui::Steel);
+            Text("Paused",84,218,49);
+            SmallLabel(session->map.name.c_str(),87,278,18);
+            if(flui::Button({85,325,387,46},"Resume",true,20,true))enterPlaying();
+            else if(flui::Button({85,381,387,43},"Change loadout",false,18,true)){
                 weaponIndex=session->sim.Player().weaponIndex;
                 options=session->sim.OptionsFor(weaponIndex);armorTab=0;
                 screen=Screen::Loadout;
-            }
-            if (UiButton({cx-209.0f, h/2+13.0f, 418, 63}, "SETTINGS", false, 23)) {
-                settingsReturn = Screen::Paused;
-                screen = Screen::Settings;
-            }
-            if (UiButton({cx-209.0f, h/2+88.0f, 418, 63}, "MAIN MENU", false, 23)) {
-                session.reset();
-                screen = Screen::Title;
+            } else if(flui::Button({85,434,387,43},"Settings",false,18,true)){
+                settingsReturn=Screen::Paused;screen=Screen::Settings;
+            } else if(flui::Button({85,487,387,43},"Leave match",false,18,true)) {
+                session.reset();screen=Screen::Title;
             }
         }
-        if (screen == Screen::Settings) {
-            DrawMenuHeader("SETTINGS", "Mouse, field of view and graphics detail", pageX, h/2-275);
-            Panel({static_cast<float>(pageX),h/2-143.0f,660,465});
-            if(UiButton({float(pageX+335),h/2-190.f,323,39},
-                         hudSettingsPage?"GRAPHICS SETTINGS":"HUD / CONTROLS",true,18))
-                hudSettingsPage=!hudSettingsPage;
+        else if (screen==Screen::Settings) {
+            flui::Header("PREFERENCES / LOCAL PROFILE","Settings","Tune the display, controls and visual accessibility.");
+            Panel({64,185,1152,412});
+            if(UiButton({84,204,219,43},"Graphics",!hudSettingsPage,17))hudSettingsPage=false;
+            if(UiButton({314,204,219,43},"HUD & Controls",hudSettingsPage,17))hudSettingsPage=true;
+            flui::Rule(84,266,1111);
+            const auto save=[&]{f::SaveGraphicsPreferences(graphics);};
             if(hudSettingsPage) {
-                const auto saved=[&]{f::SaveGraphicsPreferences(graphics);};
-                const int start=pageX+30;
-                SmallLabel(TextFormat("HUD SCALE  %d%%",int(graphics.hudScale*100+.5f)),start,h/2-109,21,kWhite);
-                if(UiButton({float(start+347),h/2-119.f,88,37},"-",false,22)){graphics.hudScale=std::max(.7f,graphics.hudScale-.1f);saved();}
-                if(UiButton({float(start+447),h/2-119.f,88,37},"+",false,22)){graphics.hudScale=std::min(1.3f,graphics.hudScale+.1f);saved();}
-                SmallLabel(TextFormat("HUD OPACITY  %d%%",int(graphics.hudOpacity*100+.5f)),start,h/2-56,21,kWhite);
-                if(UiButton({float(start+347),h/2-66.f,88,37},"-",false,22)){graphics.hudOpacity=std::max(.35f,graphics.hudOpacity-.1f);saved();}
-                if(UiButton({float(start+447),h/2-66.f,88,37},"+",false,22)){graphics.hudOpacity=std::min(1.f,graphics.hudOpacity+.1f);saved();}
-                SmallLabel(TextFormat("ADS SENSITIVITY  %d%%",int(graphics.adsSensitivity*100+.5f)),start,h/2-4,21,kWhite);
-                if(UiButton({float(start+347),h/2-14.f,88,37},"-",false,22)){graphics.adsSensitivity=std::max(.25f,graphics.adsSensitivity-.05f);saved();}
-                if(UiButton({float(start+447),h/2-14.f,88,37},"+",false,22)){graphics.adsSensitivity=std::min(1.f,graphics.adsSensitivity+.05f);saved();}
-                struct Toggle{const char* title;bool* value;};
-                Toggle toggle[]={{"HUD",&graphics.hudVisible},{"MINIMAP",&graphics.minimap},
-                    {"COMPASS",&graphics.compass},{"KILL FEED",&graphics.feed},{"CAMERA MOTION",&graphics.cameraShake}};
-                for(int k=0;k<5;++k){
-                    auto& t=toggle[k];
-                    if(UiButton({float(start+(k%2)*304),h/2+57.f+(k/2)*49,285,40},
-                                TextFormat("%s  %s",t.title,*t.value?"ON":"OFF"),*t.value,17)){
-                        *t.value=!*t.value;saved();
-                    }
-                }
+                if(flui::Slider({88,298,502,44},"Interface size",graphics.uiScale,.90f,1.10f,20))save();
+                if(flui::Slider({88,355,502,44},"HUD size",graphics.hudScale,.7f,1.3f,12))save();
+                if(flui::Slider({88,412,502,44},"HUD opacity",graphics.hudOpacity,.35f,1,13))save();
+                if(flui::Slider({88,469,502,44},"ADS sensitivity",graphics.adsSensitivity,.25f,1,15))save();
+                struct Row{const char* title;bool* enabled;};
+                Row controls[]={{"HUD visible",&graphics.hudVisible},{"Minimap",&graphics.minimap},
+                    {"Compass",&graphics.compass},{"Combat feed",&graphics.feed},
+                    {"Camera shake",&graphics.cameraShake},{"Decorative motion",&graphics.uiMotion}};
+                for(int i=0;i<6;++i)
+                    if(flui::Toggle({635.f+(i%2)*281,301.f+(i/2)*60,267,45},controls[i].title,*controls[i].enabled))save();
+                SmallLabel("Motion blur is not used.",637,502,15);
             } else {
-            SmallLabel("FIELD OF VIEW", pageX+35, h/2-110, 23, kWhite);
-            DrawText(TextFormat("%d", fieldOfView), pageX+297, h/2-58, 30, kGold);
-            if (UiButton({static_cast<float>(pageX+33), h/2-61.0f, 70, 57}, "-", false, 28))
-                fieldOfView = std::max(60, fieldOfView-2);
-            if (UiButton({static_cast<float>(pageX+542), h/2-61.0f, 80, 57}, "+", false, 28))
-                fieldOfView = std::min(100, fieldOfView+2);
-            SmallLabel("MOUSE SENSITIVITY", pageX+35, h/2+23, 23, kWhite);
-            DrawText(TextFormat("%d / 10", mouseSensitivity), pageX+285, h/2+80, 28, kGold);
-            if (UiButton({static_cast<float>(pageX+33), h/2+77.0f, 70, 57}, "-", false, 28))
-                {mouseSensitivity=std::max(1,mouseSensitivity-1);f::SaveGraphicsPreferences(graphics);}
-            if (UiButton({static_cast<float>(pageX+542), h/2+77.0f, 80, 57}, "+", false, 28))
-                {mouseSensitivity=std::min(10,mouseSensitivity+1);f::SaveGraphicsPreferences(graphics);}
-            static constexpr std::array<const char*,4> names{"LOW","MEDIUM","HIGH","ULTRA"};
-            static constexpr std::array<const char*,4> descriptions{
-                "Direct render, short detail range, fewer particles",
-                "Edge smoothing and color grading",
-                "Sun/Water optional, SSAO, bloom and haze",
-                "Sun/Water optional, HDR and extended detail"};
-            const int active=f::PresetIndex(sceneDetail);
-            SmallLabel(TextFormat("GRAPHICS  /  %s",names[active]),pageX+35,h/2+154,20,kWhite);
-            for (int i=0; i<4; ++i) {
-                if (UiButton({float(pageX+34+i*149),h/2+192.0f,141,50},names[i],active==i,20)) {
-                    sceneDetail=f::PresetFromIndex(i);
-                    f::SaveGraphicsPreferences(graphics);
-                }
+                static constexpr const char* names[]={"Low","Medium","High","Ultra"};
+                static constexpr const char* detail[]={"Direct render / short detail range","Edge smoothing / color grading",
+                    "Ambient occlusion / bloom / haze","HDR / extended scene detail"};
+                const int active=f::PresetIndex(sceneDetail);
+                SmallLabel("GRAPHICS QUALITY",88,284,14,flui::Steel);
+                for(int i=0;i<4;++i)
+                    if(UiButton({88.f+i*129,318,119,42},names[i],active==i,17)){sceneDetail=f::PresetFromIndex(i);save();}
+                SmallLabel(detail[active],89,375,15);
+                if(flui::Toggle({88,433,249,42},"Sun shadows",graphics.sunShadows))save();
+                if(flui::Toggle({349,433,249,42},"Water reflections",graphics.waterReflections))save();
+                float v=float(mouseSensitivity);
+                if(flui::Slider({644,322,522,44},"Mouse sensitivity",v,1,10,9)){mouseSensitivity=int(v);save();}
+                v=float(fieldOfView);
+                if(flui::Slider({644,398,522,44},"Field of view",v,60,100,20)){fieldOfView=int(v);save();}
+                SmallLabel("Shadows and reflections require High or Ultra.",89,518,15);
             }
-            SmallLabel(descriptions[f::PresetIndex(sceneDetail)],pageX+35,h/2+249,15,kMuted);
-            if (UiButton({float(pageX+34),h/2+274.0f,284,38},
-                         graphics.sunShadows?"SUN SHADOWS: ON":"SUN SHADOWS: OFF",graphics.sunShadows,16)) {
-                graphics.sunShadows=!graphics.sunShadows;
-                f::SaveGraphicsPreferences(graphics);
-            }
-            if (UiButton({float(pageX+329),h/2+274.0f,291,38},
-                         graphics.waterReflections?"WATER REFLECTIONS: ON":"WATER REFLECTIONS: OFF",graphics.waterReflections,15)) {
-                graphics.waterReflections=!graphics.waterReflections;
-                f::SaveGraphicsPreferences(graphics);
-            }
-            }
-            if (UiButton({float(pageX),h/2+331.0f,660,46},"BACK",true,24))
-                screen = settingsReturn;
+            if(UiButton({64,620,172,49},"Back",true))screen=settingsReturn;
         }
-        if (screen == Screen::Results && session) {
-            const auto outcome = session->match.Outcome();
-            const auto& score = session->sim.Score();
-            const bool blue = outcome.winner == 0;
-            const bool draw = outcome.winner == 2;
-            const bool battle = session->match.Mode() == f::MatchMode::Battle;
-            const char* heading = draw ? "DRAW" : (blue ? "BLUE VICTORY" : "RED VICTORY");
-            const char* reason = "";
-            switch (outcome.reason) {
-                case f::MatchEndReason::ScoreLimit: reason = "The winning team reached the score limit."; break;
-                case f::MatchEndReason::ControlDrain: reason = "Control-point advantage drained the last enemy ticket."; break;
-                case f::MatchEndReason::CasualtyDrain: reason = "A casualty cost the losing team its last ticket."; break;
-                case f::MatchEndReason::TimeLimit:
-                    reason = draw ? "Time expired with the teams tied." : "Time expired; the team ahead won.";
-                    break;
-                case f::MatchEndReason::None: break;
+        else if(screen==Screen::Career) {
+            flui::Header("PERSONNEL / LOCAL PROFILE","Career statistics","Only completed local matches count towards this record.");
+            const char* labels[]={"MATCHES","VICTORIES","ELIMINATIONS","DEATHS"};
+            const int values[]={career.rounds,career.wins,career.kills,career.deaths};
+            for(int i=0;i<4;++i) {
+                const float x=64.f+i*292;
+                Panel({x,240,274,175});
+                SmallLabel(labels[i],int(x)+20,262,16,flui::Steel);
+                Text(TextFormat("%d",values[i]),int(x)+19,293,59);
             }
-            const auto centered = [&](const char* label, int y, int size, Color tint) {
-                DrawText(label, cx-MeasureText(label, size)/2, y, size, tint);
-            };
-            const int mid = h/2;
-            const int seconds = static_cast<int>(session->matchTime);
-            Panel({cx-365.0f, mid-242.0f, 730, 476});
-            centered(heading, mid-225, 58, draw ? kGold : (blue ? kBlue : kRed));
-            centered(TextFormat("%s   /   %s   /   %d:%02d", session->map.name.c_str(),
-                                battle ? "BATTLE" : "SKIRMISH", seconds/60, seconds%60),
-                     mid-151, 22, kWhite);
-            centered(reason, mid-114, 20, kMuted);
-            for (int team = 0; team < 2; ++team) {
-                const int x = cx-315+team*320;
-                const Color color = team == 0 ? kBlue : kRed;
-                const int frags = team == 0 ? outcome.blueFrags : outcome.redFrags;
-                const int tickets = team == 0 ? outcome.blueTickets : outcome.redTickets;
-                const int points = team == 0 ? outcome.bluePoints : outcome.redPoints;
-                Panel({static_cast<float>(x), mid-71.0f, 310, 113});
-                DrawRectangle(x+13, mid-57, 4, 83, color);
-                SmallLabel(team == 0 ? "BLUE TEAM" : "RED TEAM", x+28, mid-56, 20, color);
-                SmallLabel(battle ? TextFormat("TICKETS %d  /  FLAGS %d", tickets, points)
-                                  : TextFormat("%d / %d SCORE", frags, session->match.ScoreLimit()),
-                           x+28, mid-19, 17, kWhite);
-                if (battle) SmallLabel(TextFormat("KILLS %d", frags), x+28, mid+11, 16, kMuted);
+            if(UiButton({64,620,172,49},"Back"))screen=Screen::Title;
+        }
+        else if(screen==Screen::Loading) {
+            Panel({64,446,559,165});
+            SmallLabel("OPERATIONS / PREPARING SESSION",84,465,14,flui::Steel);
+            Text(f::MapNames()[pendingRound.mapIndex].c_str(),82,495,39);
+            flui::Rect({85,560,515,4},flui::Edge);
+            flui::Rect({85,560,82,4},flui::Steel);
+            SmallLabel("Preparing map, teams and objectives…",85,577,15);
+        }
+        else if (screen == Screen::Results && session) {
+            const auto outcome=session->match.Outcome();
+            const auto& score=session->sim.Score();
+            const bool draw=outcome.winner==2, blue=outcome.winner==0;
+            const bool battle=session->match.Mode()==f::MatchMode::Battle;
+            flui::Header("AFTER ACTION / MATCH REPORT",draw?"Draw":(blue?"Blue victory":"Red victory"),session->map.name.c_str());
+            const int seconds=int(session->matchTime);
+            SmallLabel(TextFormat("%s   /   %02d:%02d",battle?"BATTLE":"SKIRMISH",seconds/60,seconds%60),66,196,15,flui::Steel);
+            for(int team=0;team<2;++team) {
+                const int x=64+586*team;
+                const Color c=team==0?kBlue:kRed;
+                const int value=battle?(team==0?outcome.blueTickets:outcome.redTickets):
+                                        (team==0?outcome.blueFrags:outcome.redFrags);
+                Panel({float(x),234,566,196});
+                Text(team==0?"Blue team":"Red team",x+22,252,22,c);
+                Text(TextFormat("%d",value),x+22,291,54);
+                SmallLabel(battle?"TICKETS":"SCORE",x+23,367,14);
+                if(battle)SmallLabel(TextFormat("%d objectives held",team==0?outcome.bluePoints:outcome.redPoints),x+249,362,17);
             }
-            centered(TextFormat("YOU   /   KILLS %d   /   DEATHS %d",
-                                score.playerKills, score.playerDeaths), mid+65, 24, kWhite);
-            if (UiButton({cx-315.0f, mid+124.0f, 310, 62}, "REMATCH", true, 28)) {
-                const RoundConfig setup = session->config;
-                const int flag = session->initialFlag;
-                const int weapon = session->initialWeapon;
-                newSession(setup);
-                session->Deploy(flag, weapon);
+            Panel({64,451,1152,94});
+            Text(TextFormat("Personal result   /   %d eliminations   /   %d deaths",score.playerKills,score.playerDeaths),87,477,24);
+            if(UiButton({64,620,172,49},"Main menu")||IsKeyPressed(KEY_ESCAPE)){session.reset();screen=Screen::Title;}
+            else if(UiButton({748,620,188,49},"New match")){session.reset();mapOnly=false;screen=Screen::Setup;}
+            else if(UiButton({948,620,268,49},"Rematch",true)) {
+                const auto config=session->config;
+                const int flag=session->initialFlag,weapon=session->initialWeapon;
+                newSession(config);session->Deploy(flag,weapon);
+                session->sim.EquipOptions(savedKit[weapon]);
                 enterPlaying();
-            } else if (UiButton({cx+5.0f, mid+124.0f, 310, 62}, "NEW BATTLE", false, 23)) {
-                session.reset();
-                screen = Screen::Setup;
-            } else if (IsKeyPressed(KEY_ESCAPE)) {
-                session.reset();
-                screen = Screen::Title;
             }
-            centered("ESC  MAIN MENU", mid+201, 16, kMuted);
         }
+        if(menuDraw)flui::End();
         EndDrawing();
     }
     if (cursorDisabled) EnableCursor();
@@ -2134,6 +2174,8 @@ int main() {
     gWater.Unload();
     audio.Unload();
     gImportedAssets.Unload();
+    arsenalPreview.Unload();
+    flui::Shutdown();
     CloseWindow();
     return EXIT_SUCCESS;
 }
