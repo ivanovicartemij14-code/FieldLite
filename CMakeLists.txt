@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FieldLite VERSION 0.10.1 LANGUAGES C CXX)
+project(FieldLite VERSION 0.11.0 LANGUAGES C CXX)
 
 if(MSVC)
     # All targets, including raylib's dependencies, use /MT or /MTd.
@@ -76,12 +76,12 @@ if(BUILD_TESTING)
     add_executable(environment_model_tests tests/environment_model_tests.c)
     target_include_directories(environment_model_tests PRIVATE "${raylib_SOURCE_DIR}/src/external")
     file(GLOB environment_models CONFIGURE_DEPENDS "${FIELDLITE_ASSET_DIR}/nature/*.glb" "${FIELDLITE_ASSET_DIR}/iron/*.glb"
-         "${FIELDLITE_ASSET_DIR}/troops/*.glb" "${FIELDLITE_ASSET_DIR}/scenery/*.glb")
+         "${FIELDLITE_ASSET_DIR}/troops/*.glb" "${FIELDLITE_ASSET_DIR}/scenery/*.glb" "${FIELDLITE_ASSET_DIR}/viewmodels/*.glb")
     add_test(NAME environment_models COMMAND environment_model_tests ${environment_models})
     add_executable(simulation_tests tests/simulation_tests.cpp)
     target_link_libraries(simulation_tests PRIVATE fieldlite_core)
     add_test(NAME simulation_tests COMMAND simulation_tests)
-    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input)
+    foreach(component IN ITEMS maps match vehicles weapons demo_timeline scene_detail fire_input player_movement viewmodel_motion)
         add_executable(${component}_tests tests/${component}_tests.cpp)
         target_link_libraries(${component}_tests PRIVATE fieldlite_core)
         add_test(NAME ${component}_tests COMMAND ${component}_tests)
