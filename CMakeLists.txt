@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(FieldLite VERSION 0.10.0 LANGUAGES C CXX)
+project(FieldLite VERSION 0.10.1 LANGUAGES C CXX)
 
 if(MSVC)
     # All targets, including raylib's dependencies, use /MT or /MTd.

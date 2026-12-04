@@ -1,4 +1,4 @@
-# FieldLite 0.10.0
+# FieldLite 0.10.1
 Standalone low-poly game inspired by Ravenfield. Start a Quick Demo (8 seconds of practice, then up to 45 seconds in battle) or configure a full match. After the results, Rematch starts a clean round with the same initial setup. See README_RU.md for launch and build instructions. Keep the assets folder with the Windows x64 executable.
 
 Settings → Low reduces cost of decorative world geometry without changing match rules.
@@ -27,3 +27,9 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
+
+## 0.10.1 — Sun and Water
+
+On High and Ultra, the optional Sun Shadows and Water Reflections settings enable
+a filtered directional shadow map and a planar harbor mirror on Tidal Causeway.
+See SOLSTICE.md for the performance comparison and limitations.
